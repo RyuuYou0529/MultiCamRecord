@@ -2,13 +2,14 @@ from collections import deque
 import json
 from pathlib import Path
 import tempfile
-from threading import Lock
+from threading import Event, Lock, Thread
 import time
 import unittest
 import zipfile
 
 import numpy as np
 
+from multicam_record.analyze import analyze_session
 from multicam_record.camera import PcoCameraHandle
 from multicam_record.diagnostics import DIAG
 from multicam_record.engine import AcquisitionEngine
@@ -33,7 +34,7 @@ class _MockSdk:
         return {"setup": "rolling shutter"}
 
     def get_coc_runtime(self):
-        return {"coc runtime": max(0.020, self.dev.conf["exposure time"])}
+        return {"coc runtime": self.dev.conf["delay time"] + max(0.020, self.dev.conf["exposure time"])}
 
     def set_binning(self, bx, by, mode):
         self.dev.conf["binning"] = (bx, by, mode)
@@ -107,6 +108,9 @@ class _MockCamera:
         self.fifo = deque()
         self.last_frame = None
         self.lock = Lock()
+        self._auto_stop = Event()
+        self._auto_thread = None
+        self._sim_hw_ns = 1_700_000_000_000_000_000
         self.sdk = _MockSdk(self)
         self.rec = _MockRec(self)
 
@@ -124,13 +128,13 @@ class _MockCamera:
     def configureHWIO_4_statusExpos(self, on: bool, polarity: str, signal_type: str, signal_timing=None):
         self.hwio4_on = bool(on)
 
-    def fire(self, depth: int = 0) -> bool:
+    def fire(self, depth: int = 0, hw_ns: int | None = None) -> bool:
         if not self.running or depth > 8:
             return False
         x0, y0, x1, y1 = self.conf["roi"]
         h, w = y1 - y0 + 1, x1 - x0 + 1
-        now_ns = time.time_ns()
-        sec, sub_s = now_ns // 10**9, (now_ns % 10**9) / 1e9
+        stamp_ns = (hw_ns + depth * 8_000) if hw_ns is not None else time.time_ns()
+        sec, sub_s = stamp_ns // 10**9, (stamp_ns % 10**9) / 1e9
         tm = time.gmtime(sec)
         with self.lock:
             self.count += 1
@@ -151,16 +155,36 @@ class _MockCamera:
                 self.fifo.append((arr, meta))
         if self.hwio4_on and self.downstream is not None:
             if self.downstream.running and self.downstream.hwio1_on:
-                self.downstream.fire(depth + 1)
+                self.downstream.fire(depth + 1, hw_ns=hw_ns)
         return True
 
+    def _auto_loop(self):
+        period_s = max(0.010, float(self.sdk.get_coc_runtime()["coc runtime"]))
+        next_ns = time.perf_counter_ns() + 1_000_000
+        step_ns = round(period_s * 1e9)
+        sim_ns = self._sim_hw_ns
+        while not self._auto_stop.is_set() and self.running:
+            rem_s = (next_ns - time.perf_counter_ns()) / 1e9
+            if rem_s > 0 and self._auto_stop.wait(rem_s):
+                break
+            if not self.running:
+                break
+            sim_ns += step_ns
+            self.fire(0, hw_ns=sim_ns)
+            next_ns += step_ns
+
     def record(self, number_of_images=4, mode="ring buffer"):
+        self.stop()
         with self.lock:
             self.count = 0
             self.fifo.clear()
             self.last_frame = None
             self.mode = mode
             self.running = True
+        if self.conf.get("trigger") == "auto sequence":
+            self._auto_stop.clear()
+            self._auto_thread = Thread(target=self._auto_loop, daemon=True)
+            self._auto_thread.start()
 
     def image(self, idx, data_format="Mono16"):
         with self.lock:
@@ -170,6 +194,9 @@ class _MockCamera:
 
     def stop(self):
         self.running = False
+        self._auto_stop.set()
+        if self._auto_thread and self._auto_thread.is_alive():
+            self._auto_thread.join(timeout=1.0)
 
     def close(self):
         self.running = False
@@ -208,13 +235,20 @@ class EngineAndSyncTests(unittest.TestCase):
                 engine = AcquisitionEngine(
                     handles,
                     SyncSettings(mode="daisy_chain", fps=25),
-                    RecordingSettings(folder=tmp, seconds=0.22, buffer_gib=0.5),
+                    RecordingSettings(folder=tmp, prefix="dc", seconds=0.25, buffer_gib=0.5),
                 )
                 engine.run()
                 self.assertEqual(engine.state, "Complete", engine.error)
+                self.assertTrue(engine.path.name.startswith("dc_"))
+                self.assertEqual(d1.conf["trigger"], "auto sequence")
+                self.assertIn("external", d2.conf["trigger"])
                 self.assertGreater(engine.pulses_sent, 0)
                 self.assertEqual(engine.committed["cam1"], engine.pulses_sent)
                 self.assertEqual(engine.committed["cam2"], engine.pulses_sent)
+
+                report, _, _, _ = analyze_session(engine.path)
+                self.assertEqual(report["verdict"], "PASS")
+                self.assertTrue(report["overview"]["direct_index_safe"])
 
                 diag_file = Path(tmp) / "logs" / "sessions" / f"{engine.path.stem}_diag.json"
                 self.assertTrue(diag_file.exists())

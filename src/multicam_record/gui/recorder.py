@@ -2036,19 +2036,23 @@ class RecorderWindow(W.QMainWindow):
         event.accept()
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--rig", help="Rig profile TOML file")
-    parser.add_argument("--debug", action="store_true", help="Enable verbose debug logging")
-    args = parser.parse_args()
+def run_recorder(*, rig_path: str | None = None, debug: bool = False) -> int:
     DIAG.install_crash_hooks()
-    if args.debug:
+    if debug:
         DIAG.set_debug(True)
     app = W.QApplication(sys.argv[:1])
     style(app)
-    window = RecorderWindow(args.rig, debug_override=args.debug)
+    window = RecorderWindow(rig_path, debug_override=debug)
     window.show()
     return app.exec()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="multicam recorder", description="Launch the MultiCam Recorder GUI.")
+    parser.add_argument("--rig", help="Rig profile TOML file")
+    parser.add_argument("--debug", action="store_true", help="Enable verbose debug logging")
+    args = parser.parse_args(argv)
+    return run_recorder(rig_path=args.rig, debug=args.debug)
 
 
 if __name__ == "__main__":

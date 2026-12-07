@@ -309,24 +309,28 @@ class InspectorWindow(W.QMainWindow):
             event.accept()
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("session", nargs="?")
-    parser.add_argument("--debug", action="store_true", help="Enable verbose debug logging")
-    args = parser.parse_args()
+def run_inspector(*, session: str | Path | None = None, debug: bool = False) -> int:
     DIAG.install_crash_hooks()
-    if args.debug:
+    if debug:
         DIAG.set_debug(True)
     app = W.QApplication.instance()
     owns_app = app is None
     if app is None:
         app = W.QApplication(sys.argv[:1])
         style(app)
-    window = InspectorWindow(args.session)
+    window = InspectorWindow(session)
     window.show()
     window.raise_()
     window.activateWindow()
     return app.exec() if owns_app else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="multicam inspector", description="Launch the MultiCam Session Inspector GUI.")
+    parser.add_argument("session", nargs="?", help="Optional .zarr session directory to open")
+    parser.add_argument("--debug", action="store_true", help="Enable verbose debug logging")
+    args = parser.parse_args(argv)
+    return run_inspector(session=args.session, debug=args.debug)
 
 
 if __name__ == "__main__":

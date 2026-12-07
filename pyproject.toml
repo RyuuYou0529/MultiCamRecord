@@ -16,8 +16,12 @@ dependencies = [
     "PySide6",
     "av",
     "pyserial",
+    "matplotlib",
     "pco; platform_system == 'Windows' or platform_system == 'Linux'",
 ]
+
+[project.scripts]
+multicam = "multicam_record.cli:main"
 
 [project.gui-scripts]
 multicam-recorder = "multicam_record.gui.recorder:main"

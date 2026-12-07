@@ -4,6 +4,7 @@ import unittest
 
 import numpy as np
 
+from multicam_record.cli import build_parser
 from multicam_record.config import (
     RigProfile,
     load_rig_profile,
@@ -11,6 +12,7 @@ from multicam_record.config import (
     workspace_logs_dir,
     workspace_snapshots_dir,
 )
+from multicam_record.engine import build_session_path
 from multicam_record.processing import display_gray8, process_frame, sample_histogram
 from multicam_record.schema import (
     CameraConfig,
@@ -48,8 +50,8 @@ class ConfigAndProcessingTests(unittest.TestCase):
             rig_file = Path(tmp) / "rig.toml"
             cams = ensure_unique_view_names(
                 [
-                    CameraConfig(serial="101", model="pco.edge 4.2m LT", view_name="cam"),
-                    CameraConfig(serial="102", model="pco.edge 5.5m USB", view_name="cam"),
+                    CameraConfig(serial="101", model="pco.edge 4.2m LT", view_name="cam", gamma=0.6),
+                    CameraConfig(serial="102", model="pco.edge 5.5m USB", view_name="cam", gamma=1.8),
                 ]
             )
             self.assertEqual([c.view_name for c in cams], ["cam", "cam_2"])
@@ -73,18 +75,45 @@ class ConfigAndProcessingTests(unittest.TestCase):
             self.assertTrue(reloaded.debug_mode)
             applied = reloaded.apply_to_camera(CameraConfig(serial="102"), 2)
             self.assertEqual(applied.view_name, "cam_2")
+            # Gamma is intentionally not persisted in rig.toml; Recorder always starts at 1.0
+            self.assertEqual(applied.gamma, 1.0)
 
     def test_pixel_processing_and_histogram(self):
         raw = np.array([[0, 1000, 2000]], dtype=np.uint16)
         mapped = display_gray8(raw, 0, 2000)
         self.assertEqual(mapped[0].tolist(), [0, 128, 255])
+        self.assertEqual(display_gray8(raw, 0, 2000, gamma=0.5)[0].tolist(), [0, 180, 255])
+        self.assertEqual(display_gray8(raw, 0, 2000, gamma=2.0)[0].tolist(), [0, 64, 255])
 
-        cfg8 = CameraConfig(serial="1", bits=8, black=0, white=2000)
-        self.assertEqual(process_frame(raw, cfg8).dtype, np.uint8)
+        cfg8 = CameraConfig(serial="1", bits=8, black=0, white=2000, gamma=0.5)
+        out8 = process_frame(raw, cfg8)
+        self.assertEqual(out8.dtype, np.uint8)
+        self.assertEqual(out8[0].tolist(), [0, 180, 255])
+
+        cfg16 = CameraConfig(serial="1", bits=16, black=0, white=2000, gamma=0.5)
+        self.assertTrue(np.array_equal(process_frame(raw, cfg16), raw))
 
         stats = sample_histogram(np.arange(1024, dtype=np.uint16).reshape(32, 32))
         self.assertEqual(int(stats["counts"].sum()), 1024)
         self.assertLess(stats["auto_black"], stats["auto_white"])
+
+    def test_cli_subcommands(self):
+        parser = build_parser()
+        rec_args = parser.parse_args(["recorder", "--debug"])
+        self.assertEqual(rec_args.command, "recorder")
+        self.assertTrue(rec_args.debug)
+
+        ins_args = parser.parse_args(["inspector", "demo.zarr"])
+        self.assertEqual(ins_args.command, "inspector")
+        self.assertEqual(ins_args.session, "demo.zarr")
+
+        ana_args = parser.parse_args(["analyze", "demo.zarr"])
+        self.assertEqual(ana_args.command, "analyze")
+        self.assertEqual(ana_args.session, "demo.zarr")
+
+        prefixed = build_session_path(Path("D:/data"), "mouse01")
+        self.assertTrue(prefixed.name.startswith("mouse01_"))
+        self.assertTrue(prefixed.name.endswith(".zarr"))
 
 
 if __name__ == "__main__":
