@@ -1,5 +1,4 @@
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import sys
 from threading import Condition, Event, Lock, Thread
@@ -7,7 +6,7 @@ import time
 import serial
 
 from .diagnostics import DIAG
-from .schema import MAX_FPS, MIN_FPS, clamp_fps
+from .schema import MAX_FPS, MIN_FPS, clamp_fps, compute_shared_auto_exposure_s
 
 MIN_HZ = MIN_FPS
 MAX_HZ = MAX_FPS
@@ -305,10 +304,9 @@ def detect_daisy_chain(handles) -> tuple[list[str], list[list[str]], str]:
 
     names = {h.serial: f"{h.config.view_name} ({h.serial})" for h in handles}
     try:
-        with ThreadPoolExecutor(max_workers=len(handles)) as pool:
-            for fut in [pool.submit(h.configure_for_chain_probe) for h in handles]:
-                fut.result()
-        time.sleep(0.025)
+        for h in handles:
+            h.configure_for_chain_probe()
+        time.sleep(0.065)
         counts = {h.serial: h.proc_count() for h in handles}
         wait_s = max(0.035, max(h.config.effective_exposure_ms for h in handles) / 1000.0 + 0.020)
         reach: dict[str, set[str]] = {}
@@ -383,13 +381,8 @@ class IndependentSyncController:
         self._running = False
 
     def prepare(self, handles, preview: bool) -> None:
-        with ThreadPoolExecutor(max_workers=max(1, len(handles))) as pool:
-            futs = [
-                pool.submit(h.prepare_for_session, "independent", preview=preview, sync_clock=not preview)
-                for h in handles
-            ]
-            for f in futs:
-                f.result()
+        for h in handles:
+            h.prepare_for_session("independent", preview=preview, sync_clock=not preview)
 
     def start_streams(self, handles, preview: bool) -> None:
         for h in handles:
@@ -447,19 +440,15 @@ class SoftwareSyncController:
         self._accepted = {h.config.view_name: deque() for h in handles}
         self._missed = {h.config.view_name: 0 for h in handles}
         self._retried = {h.config.view_name: 0 for h in handles}
-        with ThreadPoolExecutor(max_workers=max(1, len(handles))) as pool:
-            futs = [
-                pool.submit(
-                    h.prepare_for_session,
-                    "software",
-                    preview=preview,
-                    global_fps=self.fps,
-                    sync_clock=not preview,
-                )
-                for h in handles
-            ]
-            for f in futs:
-                f.result()
+        shared_exp_s = compute_shared_auto_exposure_s([h.config for h in handles], "software", self.fps)
+        for h in handles:
+            h.prepare_for_session(
+                "software",
+                preview=preview,
+                global_fps=self.fps,
+                sync_clock=not preview,
+                shared_auto_exp_s=shared_exp_s,
+            )
 
     def start_streams(self, handles, preview: bool) -> None:
         for h in handles:
@@ -630,21 +619,17 @@ class DaisyChainSyncController:
         self._last_hw_ns.clear()
         self._last_assigned.clear()
         n = len(self._handles)
-        with ThreadPoolExecutor(max_workers=max(1, n)) as pool:
-            futs = [
-                pool.submit(
-                    h.prepare_for_session,
-                    "daisy_chain",
-                    preview=preview,
-                    global_fps=self.fps,
-                    is_chain_head=(idx == 0),
-                    is_chain_sender=(idx < n - 1),
-                    sync_clock=not preview,
-                )
-                for idx, h in enumerate(self._handles)
-            ]
-            for f in futs:
-                f.result()
+        shared_exp_s = compute_shared_auto_exposure_s([h.config for h in self._handles], "daisy_chain", self.fps)
+        for idx, h in enumerate(self._handles):
+            h.prepare_for_session(
+                "daisy_chain",
+                preview=preview,
+                global_fps=self.fps,
+                is_chain_head=(idx == 0),
+                is_chain_sender=(idx < n - 1),
+                sync_clock=not preview,
+                shared_auto_exp_s=shared_exp_s,
+            )
 
     def start_streams(self, handles, preview: bool) -> None:
         # Arm downstream SMA slaves first so every slave is waiting on SMA #1 before Master starts
@@ -786,19 +771,15 @@ class PicoSyncController:
         validate_pico_trigger(self.period_us, self.pulse_us, self.active_slots)
         self._pico = self._pico_factory(self.port_name)
         self._pico.ensure_idle()
-        with ThreadPoolExecutor(max_workers=max(1, len(handles))) as pool:
-            futs = [
-                pool.submit(
-                    h.prepare_for_session,
-                    "pico",
-                    preview=preview,
-                    global_fps=self.fps,
-                    sync_clock=not preview,
-                )
-                for h in handles
-            ]
-            for f in futs:
-                f.result()
+        shared_exp_s = compute_shared_auto_exposure_s([h.config for h in handles], "pico", self.fps)
+        for h in handles:
+            h.prepare_for_session(
+                "pico",
+                preview=preview,
+                global_fps=self.fps,
+                sync_clock=not preview,
+                shared_auto_exp_s=shared_exp_s,
+            )
 
     def start_streams(self, handles, preview: bool) -> None:
         for h in handles:

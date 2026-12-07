@@ -32,6 +32,8 @@ from ..schema import (
     clamp_fps,
     clamp_gamma,
     clean_view_name,
+    compute_shared_auto_exposure_s,
+    compute_single_auto_exposure_s,
     ensure_unique_view_names,
     short_model_name,
     shutter_options_for_model,
@@ -48,13 +50,21 @@ def _set_text(label: W.QLabel, text: str) -> None:
 class AdvancedCameraDialog(W.QDialog):
     """Advanced sensor, timing, and ROI controls."""
 
-    def __init__(self, parent, cfg: CameraConfig, active_fps: int, sync_mode: str = "software"):
+    def __init__(
+        self,
+        parent,
+        cfg: CameraConfig,
+        active_fps: int,
+        sync_mode: str = "daisy_chain",
+        all_configs: list[CameraConfig] | None = None,
+    ):
         super().__init__(parent)
         self.setWindowTitle(f"Advanced · {cfg.view_name}")
         self.setMinimumWidth(420)
         self._cfg = cfg
         self._active_fps = clamp_fps(active_fps)
         self._sync_mode = str(sync_mode)
+        self._all_configs = list(all_configs) if all_configs else [cfg]
         desc = cfg.capabilities or {}
 
         layout = W.QVBoxLayout(self)
@@ -166,20 +176,13 @@ class AdvancedCameraDialog(W.QDialog):
         layout.addWidget(btns)
 
     def _auto_exp_preview_ms(self) -> float:
-        if self._sync_mode == "independent":
-            return auto_exposure_budget_ms(self._active_fps)
-        period_ms = 1000.0 / self._active_fps
-        readout_ms = (1000.0 / self._cfg.estimated_fps) if self._cfg.estimated_fps else 25.0
-        headroom = period_ms - readout_ms
-        if self._sync_mode == "software":
-            if headroom <= 10.6:
-                return 0.1
-            guard = min(12.0, max(10.5, headroom * 0.65))
-            return max(0.1, headroom - guard)
-        if headroom <= 1.15:
-            return 0.1
-        guard = min(2.5, max(1.05, headroom * 0.40))
-        return max(0.1, headroom - guard)
+        shared_s = compute_shared_auto_exposure_s(self._all_configs, self._sync_mode, self._active_fps)
+        if shared_s is not None:
+            desc = self._cfg.capabilities or {}
+            min_e_s = float(desc.get("min exposure time", 1e-4))
+            max_e_s = float(desc.get("max exposure time", 5.0))
+            return min(max(shared_s, min_e_s), max_e_s) * 1000.0
+        return compute_single_auto_exposure_s(self._cfg, self._sync_mode, self._active_fps) * 1000.0
 
     def _on_exp_mode_changed(self) -> None:
         is_auto = bool(self.exp_mode.currentData())
@@ -911,12 +914,14 @@ class RecorderWindow(W.QMainWindow):
                 break
         self._persist()
         self._update_summaries()
+        active = self.active_configs()
         if self.engine and self.engine.active and self.engine.preview:
-            active = self.active_configs()
             if active:
                 self._apply_hardware_live_or_idle(active, "Updating active cameras...")
             else:
                 self.stop_clicked()
+        elif active and self.current_mode != "independent" and any(c.auto_exposure for c in active):
+            self._apply_hardware_live_or_idle(active, "Aligning active camera exposure...")
 
     def _set_all_active(self, active: bool) -> None:
         if self.is_recording:
@@ -929,6 +934,8 @@ class RecorderWindow(W.QMainWindow):
         self._persist()
         if self.engine and self.engine.active and self.engine.preview and not active:
             self.stop_clicked()
+        elif active and self.current_mode != "independent" and any(c.auto_exposure for c in self.configs):
+            self._apply_hardware_live_or_idle(self.active_configs(), "Aligning active camera exposure...")
 
     def _move_chain_item(self, delta: int) -> None:
         if self.is_recording:
@@ -1092,7 +1099,9 @@ class RecorderWindow(W.QMainWindow):
             return
         cfg = self.current_cfg
         eff_fps = cfg.target_fps if self.current_mode == "independent" else self.top_fps.value()
-        dlg = AdvancedCameraDialog(self, cfg, eff_fps, sync_mode=self.current_mode)
+        dlg = AdvancedCameraDialog(
+            self, cfg, eff_fps, sync_mode=self.current_mode, all_configs=self.configs
+        )
         if dlg.exec() == W.QDialog.DialogCode.Accepted:
             changes = dlg.updated_fields()
             target = replace(cfg, **changes)
@@ -1858,11 +1867,12 @@ class RecorderWindow(W.QMainWindow):
             self._set_mode_pill("idle", "")
             tile_badge = ""
 
-        for i in range(self.roster.count()):
-            it = self.roster.item(i)
-            flag = C.Qt.ItemFlag.ItemIsUserCheckable
-            if bool(it.flags() & flag) == self.is_recording:
-                it.setFlags(it.flags() & ~flag if self.is_recording else it.flags() | flag)
+        with C.QSignalBlocker(self.roster):
+            for i in range(self.roster.count()):
+                it = self.roster.item(i)
+                flag = C.Qt.ItemFlag.ItemIsUserCheckable
+                if bool(it.flags() & flag) == self.is_recording:
+                    it.setFlags(it.flags() & ~flag if self.is_recording else it.flags() | flag)
 
         if self.pico_runner is not None:
             r = self.pico_runner

@@ -10,7 +10,7 @@ import zipfile
 import numpy as np
 
 from multicam_record.analyze import analyze_session
-from multicam_record.camera import PcoCameraHandle
+from multicam_record.camera import CameraPool, PcoCameraHandle
 from multicam_record.diagnostics import DIAG
 from multicam_record.engine import AcquisitionEngine
 from multicam_record.schema import RecordingSettings, SyncSettings
@@ -20,6 +20,10 @@ from multicam_record.sync import detect_daisy_chain, period_from_fps, validate_p
 class _MockSdk:
     def __init__(self, dev):
         self.dev = dev
+        self._delay = (0, "us")
+        self._expos = (2000, "us")
+        self._armed_delay_s = 0.0
+        self._armed_expos_s = 0.002
 
     def set_timeouts(self, **kwargs):
         pass
@@ -33,8 +37,37 @@ class _MockSdk:
     def get_camera_setup(self, key):
         return {"setup": "rolling shutter"}
 
+    def get_delay_exposure_time(self):
+        return {
+            "delay": self._delay[0],
+            "delay timebase": self._delay[1],
+            "exposure": self._expos[0],
+            "exposure timebase": self._expos[1],
+        }
+
+    def set_delay_exposure_time(self, delay, delay_tb, exposure, exposure_tb):
+        scale_ns = {"ns": 1, "us": 1_000, "ms": 1_000_000}
+        if delay_tb == "ns":
+            raise ValueError("0xa00a3001: delay_timebase 'ns' unsupported")
+        step_exp_ns = int(round(self.dev.description.get("min exposure step", 1e-7) * 1e9))
+        if exposure_tb == "ns" and step_exp_ns >= 1000:
+            raise ValueError("0xa00a3001: exposure_timebase 'ns' unsupported for >=1us step")
+        exp_ns = int(exposure) * scale_ns[exposure_tb]
+        min_exp_ns = int(round(self.dev.description["min exposure time"] * 1e9))
+        if exp_ns < min_exp_ns:
+            raise ValueError(f"0xa00a3001: exposure {exp_ns}ns < min {min_exp_ns}ns")
+        self._delay = (int(delay), str(delay_tb))
+        self._expos = (int(exposure), str(exposure_tb))
+        self.dev.conf["delay time"] = int(delay) * scale_ns[delay_tb] * 1e-9
+        self.dev.conf["exposure time"] = exp_ns * 1e-9
+
+    def arm_camera(self):
+        self._armed_delay_s = float(self.dev.conf["delay time"])
+        self._armed_expos_s = float(self.dev.conf["exposure time"])
+
     def get_coc_runtime(self):
-        return {"coc runtime": self.dev.conf["delay time"] + max(0.020, self.dev.conf["exposure time"])}
+        readout_s = 0.031396 if self.dev.is_55 else 0.020
+        return {"coc runtime": self._armed_delay_s + max(readout_s, self._armed_expos_s)}
 
     def set_binning(self, bx, by, mode):
         self.dev.conf["binning"] = (bx, by, mode)
@@ -63,12 +96,14 @@ class _MockRec:
 
 
 class _MockCamera:
-    def __init__(self, serial: str):
+    def __init__(self, serial: str, model: str = "pco.edge 4.2m LT"):
         self.camera_serial = int(serial)
-        self.camera_name = "pco.edge 4.2m LT"
+        self.camera_name = model
+        self.is_55 = "5.5" in model
+        max_w, max_h = (2560, 2160) if self.is_55 else (2048, 2048)
         self.description = {
-            "max width": 2048,
-            "max height": 2048,
+            "max width": max_w,
+            "max height": max_h,
             "min width": 64,
             "min height": 16,
             "roi steps": (4, 1),
@@ -77,21 +112,21 @@ class _MockCamera:
             "binning horz vec": [1, 2, 4],
             "binning vert vec": [1, 2, 4],
             "has average binning": False,
-            "min exposure time": 0.0001,
+            "min exposure time": 0.000488 if self.is_55 else 0.0001,
             "max exposure time": 5.0,
             "min delay time": 0.0,
             "max delay time": 5.0,
-            "pixelrates": [110_000_000],
+            "pixelrates": [86_000_000] if self.is_55 else [110_000_000],
             "bit resolution": 16,
             "has acquire": True,
             "has metadata": True,
             "has timestamp": True,
         }
         self.conf = {
-            "roi": (1, 1, 2048, 2048),
+            "roi": (1, 1, max_w, max_h),
             "exposure time": 0.002,
             "delay time": 0.0,
-            "pixel rate": 110_000_000,
+            "pixel rate": self.description["pixelrates"][0],
             "conversion factor": 0.46,
             "trigger": "auto sequence",
             "acquire": "auto",
@@ -121,6 +156,7 @@ class _MockCamera:
     @configuration.setter
     def configuration(self, patch):
         self.conf.update(patch)
+        self.sdk.arm_camera()
 
     def configureHWIO_1_exposureTrigger(self, on: bool, polarity: str):
         self.hwio1_on = bool(on)
@@ -217,6 +253,30 @@ class EngineAndSyncTests(unittest.TestCase):
         ordered, chains, _ = detect_daisy_chain([h2, h1])
         self.assertEqual(ordered, ["1001", "1002"])
         self.assertEqual(len(chains), 1)
+
+        # Mixed 4.2m + 5.5m rig-wide Auto Exposure must unify both cameras to the exact same duration
+        # and stay 100% idempotent across repeated apply_configs calls (including Master delay & float edge cases)
+        m42 = _MockCamera("6017", "pco.edge 4.2m LT")
+        m55 = _MockCamera("2364", "pco.edge 5.5m USB")
+        m55.description["min exposure time"] = 488283 / 1e9  # IEEE-754 int(x * 1e9) == 488282 < 488283 regression case
+        p42, p55 = PcoCameraHandle(m42), PcoCameraHandle(m55)
+        p42.apply_initial_preset(fps=30)
+        p55.apply_initial_preset(fps=30)
+        p42.config.chain_order, p55.config.chain_order = 1, 2
+        pool = CameraPool(scanner=lambda _: [p42, p55])
+        cfgs = pool.scan()
+        applied_30 = pool.apply_configs(cfgs, sync_mode="daisy_chain", global_fps=30)
+        self.assertAlmostEqual(applied_30[0].effective_exposure_ms, applied_30[1].effective_exposure_ms, places=4)
+        self.assertAlmostEqual(applied_30[0].effective_exposure_ms, 0.488283, places=5)
+        self.assertAlmostEqual(applied_30[0].effective_delay_ms, 13.333, places=2)
+
+        reapplied_30 = pool.apply_configs(applied_30, sync_mode="daisy_chain", global_fps=30)
+        self.assertAlmostEqual(reapplied_30[0].effective_exposure_ms, applied_30[0].effective_exposure_ms, places=4)
+        self.assertAlmostEqual(reapplied_30[0].effective_delay_ms, applied_30[0].effective_delay_ms, places=2)
+
+        applied_25 = pool.apply_configs(reapplied_30, sync_mode="daisy_chain", global_fps=25)
+        self.assertAlmostEqual(applied_25[0].effective_exposure_ms, applied_25[1].effective_exposure_ms, places=3)
+        self.assertGreater(applied_25[0].effective_exposure_ms, 5.0)
 
     def test_acquisition_engine_and_diagnostics_bundle(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,8 +1,7 @@
 from calendar import timegm
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
-from threading import Lock
+from threading import Lock, RLock
 import time
 
 from .diagnostics import DIAG
@@ -10,9 +9,10 @@ from .schema import (
     DEFAULT_FPS,
     CameraConfig,
     Frame,
-    auto_exposure_budget_ms,
     centered_roi,
     clamp_fps,
+    compute_shared_auto_exposure_s,
+    compute_single_auto_exposure_s,
     detect_roi_preset,
     ensure_unique_view_names,
     shutter_options_for_model,
@@ -54,6 +54,122 @@ def _read_shutter_mode(device) -> str:
         return "rolling shutter"
 
 
+_SDK_CONFIG_LOCK = RLock()
+
+
+def _encode_pco_time(
+    value_s: float,
+    *,
+    min_ns: int,
+    max_ms: int,
+    step_ns: int,
+    allow_ns: bool,
+) -> tuple[int, str]:
+    max_ns = max(min_ns, int(max_ms) * 1_000_000)
+    target_ns = min(max(int(round(max(0.0, float(value_s)) * 1e9)), min_ns), max_ns)
+    if allow_ns and step_ns < 1000 and target_ns <= 4_000_000:
+        return target_ns, "ns"
+    min_us = (min_ns + 999) // 1000
+    max_us = max(min_us, max_ns // 1000)
+    target_us = min(max(int(round(target_ns / 1000.0)), min_us), max_us)
+    if target_us <= 4_000_000:
+        return target_us, "us"
+    min_ms_val = (min_ns + 999_999) // 1_000_000
+    max_ms_val = max(min_ms_val, int(max_ms))
+    target_ms = min(max(int(round(target_ns / 1_000_000.0)), min_ms_val), max_ms_val)
+    return target_ms, "ms"
+
+
+def _set_delay_exposure_seconds(
+    device,
+    *,
+    delay_s: float | None = None,
+    exposure_s: float | None = None,
+    desc: dict | None = None,
+    arm: bool = True,
+) -> None:
+    """
+    Set hardware delay and/or exposure time via explicit timebases and arm the camera.
+    Avoids pco-python 2.6 float-truncation and 'ns' delay-timebase bugs (0xa00a3001).
+    """
+    if delay_s is None and exposure_s is None:
+        return
+    sdk = getattr(device, "sdk", None)
+    if sdk is not None and hasattr(sdk, "get_delay_exposure_time") and hasattr(sdk, "set_delay_exposure_time"):
+        info = desc if desc is not None else (getattr(device, "description", None) or {})
+        raw_desc = getattr(device, "_camera_description", None) or {}
+        min_exp_ns = (
+            int(round(float(info["min exposure time"]) * 1e9))
+            if "min exposure time" in info
+            else int(raw_desc.get("Min Expos DESC", 100_000))
+        )
+        max_exp_ms = (
+            int(round(float(info["max exposure time"]) * 1e3))
+            if "max exposure time" in info
+            else int(raw_desc.get("Max Expos DESC", 5000))
+        )
+        step_exp_ns = (
+            int(round(float(info["min exposure step"]) * 1e9))
+            if "min exposure step" in info
+            else int(raw_desc.get("Min Expos Step DESC", 100))
+        )
+        min_del_ns = (
+            int(round(float(info["min delay time"]) * 1e9))
+            if "min delay time" in info
+            else int(raw_desc.get("Min Delay DESC", 0))
+        )
+        max_del_ms = (
+            int(round(float(info["max delay time"]) * 1e3))
+            if "max delay time" in info
+            else int(raw_desc.get("Max Delay DESC", 5000))
+        )
+        step_del_ns = (
+            int(round(float(info["min delay step"]) * 1e9))
+            if "min delay step" in info
+            else int(raw_desc.get("Min Delay Step DESC", 1000))
+        )
+
+        de = sdk.get_delay_exposure_time()
+        tb_scale = {"ns": 1e-9, "us": 1e-6, "ms": 1e-3}
+        cur_del_s = de["delay"] * tb_scale[de["delay timebase"]]
+        d_val, d_tb = _encode_pco_time(
+            cur_del_s if delay_s is None else delay_s,
+            min_ns=min_del_ns,
+            max_ms=max_del_ms,
+            step_ns=step_del_ns,
+            allow_ns=False,
+        )
+        if exposure_s is None:
+            e_val, e_tb = int(de["exposure"]), str(de["exposure timebase"])
+            if e_tb == "ns" and step_exp_ns >= 1000:
+                e_val, e_tb = _encode_pco_time(
+                    e_val * 1e-9,
+                    min_ns=min_exp_ns,
+                    max_ms=max_exp_ms,
+                    step_ns=step_exp_ns,
+                    allow_ns=False,
+                )
+        else:
+            e_val, e_tb = _encode_pco_time(
+                exposure_s,
+                min_ns=min_exp_ns,
+                max_ms=max_exp_ms,
+                step_ns=step_exp_ns,
+                allow_ns=True,
+            )
+        sdk.set_delay_exposure_time(d_val, d_tb, e_val, e_tb)
+        if arm and hasattr(sdk, "arm_camera"):
+            sdk.arm_camera()
+    else:
+        patch = {}
+        if exposure_s is not None:
+            patch["exposure time"] = max(0.0, float(exposure_s))
+        if delay_s is not None:
+            patch["delay time"] = max(0.0, float(delay_s))
+        if patch:
+            device.configuration = patch
+
+
 def _open_usb_camera(serial: int | None = None):
     import pco
     from pco.camera_exception import CameraException
@@ -92,9 +208,11 @@ def _config_signature(
     global_fps: int,
     *,
     is_chain_head: bool = False,
+    shared_auto_exp_s: float | None = None,
 ) -> tuple:
     effective_rate = clamp_fps(cfg.target_fps if sync_mode == "independent" else global_fps)
     daisy_master = bool(sync_mode == "daisy_chain" and is_chain_head)
+    shared_tag = round(shared_auto_exp_s, 6) if (cfg.auto_exposure and shared_auto_exp_s is not None) else None
     return (
         cfg.shutter_mode,
         cfg.binning,
@@ -108,6 +226,7 @@ def _config_signature(
         sync_mode,
         daisy_master,
         effective_rate if (cfg.auto_exposure or sync_mode == "independent" or daisy_master) else 0,
+        shared_tag,
     )
 
 
@@ -277,8 +396,9 @@ class PcoCameraHandle:
         global_fps: int = DEFAULT_FPS,
         *,
         is_chain_head: bool = False,
+        shared_auto_exp_s: float | None = None,
     ) -> CameraConfig:
-        with self._lock:
+        with _SDK_CONFIG_LOCK, self._lock:
             self._stop_if_needed()
             current_shutter = self.config.shutter_mode if self.actual_raw else _read_shutter_mode(self.device)
             if target.shutter_mode and target.shutter_mode != "Not reported" and target.shutter_mode != current_shutter:
@@ -339,20 +459,32 @@ class PcoCameraHandle:
             if need_ceiling_probe:
                 if binning_changed:
                     self.device.sdk.set_binning(bx, by, bmode)
-                probe_min_s = min(max(min_exp_s, 1e-4), max_exp_s)
+                rate_changed = bool(pixel_rate and pixel_rate != original["pixel rate"])
                 geom_patch = {
                     "roi": hw_roi,
                     "trigger": target_trigger,
-                    "exposure time": probe_min_s,
-                    "delay time": 0.0,
                 }
-                if pixel_rate and pixel_rate != original["pixel rate"]:
+                if rate_changed:
                     geom_patch["pixel rate"] = pixel_rate
                 if "noise filter" in original and target.noise_filter in ("off", "on", "on & hot pixel correction"):
                     if original["noise filter"] != target.noise_filter:
                         geom_patch["noise filter"] = target.noise_filter
                 self.device.configuration = geom_patch
                 self._trigger_cached = target_trigger
+                if rate_changed:
+                    desc = self.device.description
+                    min_exp_s = float(desc.get("min exposure time", 1e-4))
+                    max_exp_s = float(desc.get("max exposure time", 5.0))
+                    min_del_s = float(desc.get("min delay time", 0.0))
+                    max_del_s = float(desc.get("max delay time", 5.0))
+                probe_min_s = min(max(min_exp_s, 1e-4), max_exp_s)
+                _set_delay_exposure_seconds(
+                    self.device,
+                    delay_s=0.0,
+                    exposure_s=probe_min_s,
+                    desc=desc,
+                    arm=True,
+                )
                 try:
                     min_coc_s = float(self.device.sdk.get_coc_runtime().get("coc runtime", 0.0))
                     pure_readout_s = (
@@ -371,29 +503,17 @@ class PcoCameraHandle:
                 original = self.device.configuration
 
             readout_s = (1.0 / ceiling_fps) if (ceiling_fps and ceiling_fps > 0) else 0.025
+            probed_cfg = replace(target, estimated_fps=ceiling_fps, capabilities=desc)
 
             if target.auto_exposure:
-                if external or daisy_master:
-                    headroom_s = period_s - readout_s
-                    if sync_mode == "software":
-                        # Software USB trigger shares the USB 3.0 bus & SC2_Cam mutex with 2 MiB image
-                        # delivery (~4.5 ms) plus OS thread scheduling. Reserve 10.5–12.0 ms clear window.
-                        if headroom_s <= min_exp_s + 0.0105:
-                            probe_exp_s = min_exp_s
-                        else:
-                            guard_s = min(0.0120, max(0.0105, headroom_s * 0.65))
-                            probe_exp_s = min(max(headroom_s - guard_s, min_exp_s), max_exp_s)
-                    else:
-                        # Hardware SMA trigger (Daisy Chain head/slave & Pico): low motion blur & clean SMA #4 LOW phase.
-                        if headroom_s <= min_exp_s + 0.00105:
-                            probe_exp_s = min_exp_s
-                        else:
-                            guard_s = min(0.0025, max(0.00105, headroom_s * 0.40))
-                            probe_exp_s = min(max(headroom_s - guard_s, min_exp_s), max_exp_s)
-                        if daisy_master:
-                            probe_exp_s = min(probe_exp_s, max(min_exp_s, period_s - 0.005))
+                own_limit_s = compute_single_auto_exposure_s(
+                    probed_cfg, sync_mode, global_fps, is_chain_head=is_chain_head
+                )
+                if sync_mode != "independent" and shared_auto_exp_s is not None:
+                    wanted_s = min(own_limit_s, float(shared_auto_exp_s))
+                    probe_exp_s = min(max(wanted_s, min_exp_s), max_exp_s)
                 else:
-                    probe_exp_s = min(max(auto_exposure_budget_ms(rate_hz) / 1000.0, min_exp_s), max_exp_s)
+                    probe_exp_s = own_limit_s
                 probe_del_s = 0.0
             else:
                 probe_exp_s = min(max(float(target.exposure_ms) / 1000.0, min_exp_s), max_exp_s)
@@ -416,14 +536,21 @@ class PcoCameraHandle:
             if "noise filter" in original and target.noise_filter in ("off", "on", "on & hot pixel correction"):
                 if original["noise filter"] != target.noise_filter:
                     patch["noise filter"] = target.noise_filter
-            if abs(probe_exp_s - original["exposure time"]) > 1e-6:
-                patch["exposure time"] = probe_exp_s
-            if abs(probe_del_s - original["delay time"]) > 1e-6:
-                patch["delay time"] = probe_del_s
 
             if patch:
                 self.device.configuration = patch
                 self._trigger_cached = target_trigger
+
+            exp_changed = abs(probe_exp_s - original["exposure time"]) > 1e-6
+            del_changed = abs(probe_del_s - original["delay time"]) > 1e-6
+            if exp_changed or del_changed:
+                _set_delay_exposure_seconds(
+                    self.device,
+                    delay_s=probe_del_s if del_changed else None,
+                    exposure_s=probe_exp_s if exp_changed else None,
+                    desc=desc,
+                    arm=True,
+                )
 
             if target.auto_exposure or daisy_master:
                 try:
@@ -442,7 +569,13 @@ class PcoCameraHandle:
                     if busy_s > safe_period_s and probe_exp_s > min_exp_s:
                         trimmed_s = max(min_exp_s, probe_exp_s - (busy_s - safe_period_s))
                         if abs(trimmed_s - probe_exp_s) > 1e-5:
-                            self.device.configuration = {"exposure time": trimmed_s}
+                            _set_delay_exposure_seconds(
+                                self.device,
+                                delay_s=0.0,
+                                exposure_s=trimmed_s,
+                                desc=desc,
+                                arm=True,
+                            )
                             try:
                                 coc_s = float(self.device.sdk.get_coc_runtime().get("coc runtime", 0.0))
                             except Exception:
@@ -450,7 +583,12 @@ class PcoCameraHandle:
                 # Pace internal-clock cameras (Independent or Daisy Chain FPGA Master) via exact hardware delay
                 if not external and coc_s > 0 and period_s > coc_s + 1e-6:
                     auto_del_s = min(max(period_s - coc_s, min_del_s), max_del_s)
-                    self.device.configuration = {"delay time": auto_del_s}
+                    _set_delay_exposure_seconds(
+                        self.device,
+                        delay_s=auto_del_s,
+                        desc=desc,
+                        arm=True,
+                    )
 
             self.config = replace(
                 target,
@@ -462,7 +600,13 @@ class PcoCameraHandle:
             )
             self._init_static_acquisition_flags()
             out = self.readback(intrinsic_ceiling_fps=ceiling_fps)
-            self._applied_sig = _config_signature(out, sync_mode, global_fps, is_chain_head=is_chain_head)
+            self._applied_sig = _config_signature(
+                out,
+                sync_mode,
+                global_fps,
+                is_chain_head=is_chain_head,
+                shared_auto_exp_s=shared_auto_exp_s,
+            )
             DIAG.debug(
                 "camera",
                 f"Configured {out.view_name} ({self.serial})",
@@ -506,62 +650,68 @@ class PcoCameraHandle:
         is_chain_head: bool = False,
         is_chain_sender: bool = False,
         sync_clock: bool = True,
+        shared_auto_exp_s: float | None = None,
     ) -> CameraConfig:
-        wanted_sig = _config_signature(self.config, sync_mode, global_fps, is_chain_head=is_chain_head)
-        if self._applied_sig != wanted_sig:
-            self.apply_config(
+        with _SDK_CONFIG_LOCK:
+            wanted_sig = _config_signature(
                 self.config,
-                sync_mode=sync_mode,
-                global_fps=global_fps,
+                sync_mode,
+                global_fps,
                 is_chain_head=is_chain_head,
+                shared_auto_exp_s=shared_auto_exp_s,
             )
+            if self._applied_sig != wanted_sig:
+                self.apply_config(
+                    self.config,
+                    sync_mode=sync_mode,
+                    global_fps=global_fps,
+                    is_chain_head=is_chain_head,
+                    shared_auto_exp_s=shared_auto_exp_s,
+                )
 
-        with self._lock:
-            self._stop_if_needed()
-            self._init_static_acquisition_flags()
+            with self._lock:
+                self._stop_if_needed()
+                self._init_static_acquisition_flags()
 
-            daisy_master = bool(sync_mode == "daisy_chain" and is_chain_head)
-            external = sync_mode != "independent" and not daisy_master
-            target_trigger = "external exposure start & software trigger" if external else "auto sequence"
-            if self._trigger_cached != target_trigger:
-                self.device.configuration = {"trigger": target_trigger}
-                self._trigger_cached = target_trigger
-                if self.actual_raw:
-                    self.actual_raw["trigger"] = target_trigger
+                daisy_master = bool(sync_mode == "daisy_chain" and is_chain_head)
+                external = sync_mode != "independent" and not daisy_master
+                target_trigger = "external exposure start & software trigger" if external else "auto sequence"
+                if self._trigger_cached != target_trigger:
+                    self.device.configuration = {"trigger": target_trigger}
+                    self._trigger_cached = target_trigger
+                    if self.actual_raw:
+                        self.actual_raw["trigger"] = target_trigger
 
-            if sync_mode == "daisy_chain":
-                self._set_hwio_cached(trig_in=not is_chain_head, expos_out=is_chain_sender)
-            elif sync_mode == "pico":
-                self._set_hwio_cached(trig_in=True, expos_out=False)
-            else:
-                self._set_hwio_cached(trig_in=False, expos_out=False)
+                if sync_mode == "daisy_chain":
+                    self._set_hwio_cached(trig_in=not is_chain_head, expos_out=is_chain_sender)
+                elif sync_mode == "pico":
+                    self._set_hwio_cached(trig_in=True, expos_out=False)
+                else:
+                    self._set_hwio_cached(trig_in=False, expos_out=False)
 
-            if sync_clock and not self._clock_synced:
-                now = datetime.now(timezone.utc)
-                try:
-                    self.device.sdk.set_date_time(
-                        now.year, now.month, now.day, now.hour, now.minute, now.second
-                    )
-                    self._clock_synced = True
-                except Exception:
-                    pass
+                if sync_clock and not self._clock_synced:
+                    now = datetime.now(timezone.utc)
+                    try:
+                        self.device.sdk.set_date_time(
+                            now.year, now.month, now.day, now.hour, now.minute, now.second
+                        )
+                        self._clock_synced = True
+                    except Exception:
+                        pass
 
-            self.preview_mode = bool(preview)
-            return self.config
+                self.preview_mode = bool(preview)
+                return self.config
 
     def configure_for_chain_probe(self) -> None:
-        with self._lock:
+        with _SDK_CONFIG_LOCK, self._lock:
             self._stop_if_needed()
             self._init_static_acquisition_flags()
-            patch = {}
             if self._trigger_cached != "external exposure start & software trigger":
-                patch["trigger"] = "external exposure start & software trigger"
-            if self.config.effective_delay_ms > 1e-4:
-                patch["delay time"] = 0.0
-            if patch:
-                self.device.configuration = patch
+                self.device.configuration = {"trigger": "external exposure start & software trigger"}
                 self._trigger_cached = "external exposure start & software trigger"
-                self._applied_sig = None
+            _set_delay_exposure_seconds(self.device, delay_s=0.0, arm=False)
+            self._applied_sig = None
+            self.config = replace(self.config, effective_delay_ms=0.0)
             self._set_hwio_cached(trig_in=True, expos_out=True)
             self.last_image_count = 0
             self.device.record(number_of_images=4, mode="ring buffer")
@@ -700,61 +850,62 @@ class CameraPool:
 
     def scan(self, profile=None) -> list[CameraConfig]:
         fps = profile.sync.fps if profile else DEFAULT_FPS
-        if self._scanner is not None:
-            fresh_handles = self._scanner(self.handles)
-            self.handles = {h.serial: h for h in fresh_handles}
-        else:
-            from pco.camera_exception import CameraException
+        with _SDK_CONFIG_LOCK:
+            if self._scanner is not None:
+                fresh_handles = self._scanner(self.handles)
+                self.handles = {h.serial: h for h in fresh_handles}
+            else:
+                from pco.camera_exception import CameraException
 
-            alive = {}
-            for serial, handle in list(self.handles.items()):
-                if handle.is_alive():
-                    alive[serial] = handle
-                else:
-                    handle.close()
-            self.handles = alive
+                alive = {}
+                for serial, handle in list(self.handles.items()):
+                    if handle.is_alive():
+                        alive[serial] = handle
+                    else:
+                        handle.close()
+                self.handles = alive
 
-            while True:
-                try:
-                    dev = _open_usb_camera(None)
-                except CameraException as exc:
-                    if "no camera found" in str(exc).lower():
-                        break
-                    raise
-                serial = str(dev.camera_serial)
-                if serial in self.handles:
-                    dev.close()
-                    break
-                handle = PcoCameraHandle(dev)
-                if profile and serial in profile.cameras:
-                    handle.readback()
-                else:
+                while True:
                     try:
-                        handle.apply_initial_preset(fps=fps)
-                    except Exception:
+                        dev = _open_usb_camera(None)
+                    except CameraException as exc:
+                        if "no camera found" in str(exc).lower():
+                            break
+                        raise
+                    serial = str(dev.camera_serial)
+                    if serial in self.handles:
+                        dev.close()
+                        break
+                    handle = PcoCameraHandle(dev)
+                    if profile and serial in profile.cameras:
                         handle.readback()
-                self.handles[serial] = handle
+                    else:
+                        try:
+                            handle.apply_initial_preset(fps=fps)
+                        except Exception:
+                            handle.readback()
+                    self.handles[serial] = handle
 
-        ordered = sorted(self.handles.values(), key=lambda h: h.serial)
-        configs = []
-        for idx, handle in enumerate(ordered, start=1):
-            cfg = handle.config if handle.actual_raw else handle.readback()
-            if profile is not None:
-                merged = profile.apply_to_camera(cfg, idx)
-                handle.config = merged
-                cfg = merged
-            elif not cfg.view_name:
-                cfg = replace(cfg, view_name=f"cam{idx}", chain_order=cfg.chain_order or idx)
-                handle.config = cfg
-            configs.append(cfg)
+            ordered = sorted(self.handles.values(), key=lambda h: h.serial)
+            configs = []
+            for idx, handle in enumerate(ordered, start=1):
+                cfg = handle.config if handle.actual_raw else handle.readback()
+                if profile is not None:
+                    merged = profile.apply_to_camera(cfg, idx)
+                    handle.config = merged
+                    cfg = merged
+                elif not cfg.view_name:
+                    cfg = replace(cfg, view_name=f"cam{idx}", chain_order=cfg.chain_order or idx)
+                    handle.config = cfg
+                configs.append(cfg)
 
-        configs = ensure_unique_view_names(configs)
-        configs.sort(key=lambda c: (c.chain_order if c.chain_order > 0 else 9999, c.serial))
-        for idx, cfg in enumerate(configs, start=1):
-            cfg = replace(cfg, chain_order=idx)
-            self.handles[cfg.serial].config = cfg
-            configs[idx - 1] = cfg
-        return configs
+            configs = ensure_unique_view_names(configs)
+            configs.sort(key=lambda c: (c.chain_order if c.chain_order > 0 else 9999, c.serial))
+            for idx, cfg in enumerate(configs, start=1):
+                cfg = replace(cfg, chain_order=idx)
+                self.handles[cfg.serial].config = cfg
+                configs[idx - 1] = cfg
+            return configs
 
     def apply_configs(
         self,
@@ -765,29 +916,56 @@ class CameraPool:
         if not configs:
             return []
 
-        merged_view = {ser: h.config for ser, h in self.handles.items()}
-        for cfg in configs:
-            merged_view[cfg.serial] = cfg
-        active_sorted = sorted(
-            (c for c in merged_view.values() if c.active),
-            key=lambda c: (c.chain_order if c.chain_order > 0 else 9999, c.serial),
-        )
-        head_serial = active_sorted[0].serial if active_sorted else None
-
-        def _apply_one(cfg: CameraConfig) -> CameraConfig:
-            handle = self.handles.get(cfg.serial)
-            if handle is None:
-                raise RuntimeError(f"Camera {cfg.serial} disconnected; scan again")
-            return handle.apply_config(
-                cfg,
-                sync_mode=sync_mode,
-                global_fps=global_fps,
-                is_chain_head=(sync_mode == "daisy_chain" and cfg.serial == head_serial),
+        with _SDK_CONFIG_LOCK:
+            merged_view = {ser: h.config for ser, h in self.handles.items()}
+            for cfg in configs:
+                merged_view[cfg.serial] = cfg
+            active_sorted = sorted(
+                (c for c in merged_view.values() if c.active),
+                key=lambda c: (c.chain_order if c.chain_order > 0 else 9999, c.serial),
             )
+            head_serial = active_sorted[0].serial if active_sorted else None
+            shared_exp_s = compute_shared_auto_exposure_s(list(merged_view.values()), sync_mode, global_fps)
 
-        with ThreadPoolExecutor(max_workers=max(1, len(configs))) as pool:
-            futures = [pool.submit(_apply_one, c) for c in configs]
-            return [f.result() for f in futures]
+            def _apply_one(cfg: CameraConfig, shared_s: float | None) -> CameraConfig:
+                handle = self.handles.get(cfg.serial)
+                if handle is None:
+                    raise RuntimeError(f"Camera {cfg.serial} disconnected; scan again")
+                return handle.apply_config(
+                    cfg,
+                    sync_mode=sync_mode,
+                    global_fps=global_fps,
+                    is_chain_head=(sync_mode == "daisy_chain" and cfg.serial == head_serial),
+                    shared_auto_exp_s=shared_s,
+                )
+
+            results = {c.serial: _apply_one(c, shared_exp_s) for c in configs}
+
+            # If a geometry/rate change shifted the rig-wide readout bottleneck, sync all active auto-exposure peers
+            for ser, updated in results.items():
+                merged_view[ser] = updated
+            new_shared_s = compute_shared_auto_exposure_s(list(merged_view.values()), sync_mode, global_fps)
+            if new_shared_s is not None and sync_mode != "independent":
+                shared_shifted = shared_exp_s is None or abs(new_shared_s - shared_exp_s) > 2e-5
+                need_realign = [
+                    c
+                    for c in merged_view.values()
+                    if c.active
+                    and c.auto_exposure
+                    and c.serial in self.handles
+                    and (
+                        (shared_shifted and abs(c.effective_exposure_ms - new_shared_s * 1000.0) > 0.035)
+                        or (c.serial not in results and abs(c.effective_exposure_ms - new_shared_s * 1000.0) > 0.035)
+                    )
+                ]
+                for c in need_realign:
+                    results[c.serial] = _apply_one(c, new_shared_s)
+
+            ordered_serials = [c.serial for c in configs]
+            for ser in results:
+                if ser not in ordered_serials:
+                    ordered_serials.append(ser)
+            return [results[ser] for ser in ordered_serials]
 
     def get_handles(self, configs: list[CameraConfig]) -> list[PcoCameraHandle]:
         out = []

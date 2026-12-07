@@ -81,6 +81,68 @@ def auto_exposure_budget_ms(fps: int) -> float:
     return max(0.1, min(period_ms * 0.90, period_ms - 2.0))
 
 
+def compute_single_auto_exposure_s(
+    cfg: "CameraConfig",
+    sync_mode: str,
+    global_fps: int,
+    *,
+    is_chain_head: bool = False,
+) -> float:
+    """Compute the maximum safe auto-exposure duration (seconds) for one camera."""
+    desc = cfg.capabilities or {}
+    min_exp_s = float(desc.get("min exposure time", 1e-4))
+    max_exp_s = float(desc.get("max exposure time", 5.0))
+    rate_hz = clamp_fps(cfg.target_fps if sync_mode == "independent" else global_fps)
+    if sync_mode == "independent":
+        return min(max(auto_exposure_budget_ms(rate_hz) / 1000.0, min_exp_s), max_exp_s)
+
+    period_s = 1.0 / rate_hz
+    readout_s = (1.0 / cfg.estimated_fps) if (cfg.estimated_fps and cfg.estimated_fps > 0) else 0.025
+    headroom_s = period_s - readout_s
+    daisy_master = bool(sync_mode == "daisy_chain" and is_chain_head)
+
+    if sync_mode == "software":
+        if headroom_s <= min_exp_s + 0.0105:
+            exp_s = min_exp_s
+        else:
+            guard_s = min(0.0120, max(0.0105, headroom_s * 0.65))
+            exp_s = min(max(headroom_s - guard_s, min_exp_s), max_exp_s)
+    else:
+        if headroom_s <= min_exp_s + 0.00105:
+            exp_s = min_exp_s
+        else:
+            guard_s = min(0.0025, max(0.00105, headroom_s * 0.40))
+            exp_s = min(max(headroom_s - guard_s, min_exp_s), max_exp_s)
+        if daisy_master:
+            exp_s = min(exp_s, max(min_exp_s, period_s - 0.005))
+    return exp_s
+
+
+def compute_shared_auto_exposure_s(
+    configs: list["CameraConfig"],
+    sync_mode: str,
+    global_fps: int,
+) -> float | None:
+    """Compute a unified auto-exposure duration (seconds) bounded by the slowest active camera."""
+    if sync_mode == "independent":
+        return None
+    active = [c for c in configs if c.active]
+    if not active:
+        return None
+    if sync_mode == "daisy_chain":
+        active = sorted(active, key=lambda c: (c.chain_order if c.chain_order > 0 else 9999, c.serial))
+    limits = [
+        compute_single_auto_exposure_s(
+            c,
+            sync_mode,
+            global_fps,
+            is_chain_head=(sync_mode == "daisy_chain" and idx == 0),
+        )
+        for idx, c in enumerate(active)
+    ]
+    return min(limits) if limits else None
+
+
 def shutter_options_for_model(model: str, current: str = "rolling shutter") -> list[str]:
     low = (model or "").lower()
     if "edge 5.5" in low:
