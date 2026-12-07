@@ -337,13 +337,37 @@ def analyze_session(
             actual_fps = (total_intervals / span_s) if span_s > 0 else 0.0
             drift_ppm = ((actual_fps - cam_nom_fps) / cam_nom_fps * 1e6) if cam_nom_fps > 0 else 0.0
 
-            # 1-second & 60-second windowed FPS buckets (whole completed windows)
-            full_secs = int(np.floor(span_s))
-            if full_secs >= 1:
-                sec_bins = np.bincount(np.floor(rel_s).astype(np.int64), minlength=full_secs + 1)[:full_secs]
-                fps_1s_traces[n] = sec_bins.astype(np.float64)
+            # 1-second & 60-second windowed effective FPS via continuous cumulative frame-phase
+            # interpolation F(t): avoids discrete Vernier +1 FPS spikes when hardware cadence is
+            # e.g. 30.0047 Hz instead of 30.0000 Hz, while preserving exact frame drops & stalls.
+            quantum_s = 1.0 / max(0.1, cam_nom_fps)
+            tail_dt_s = (float(np.median(dt_c)) / 1000.0) if len(dt_c) else quantum_s
+            lead_miss_n = (
+                max(0, int(tid[0]) - 1)
+                if (sync_mode != "independent" and len(tid) == len(clk) and total_pulses > 0)
+                else 0
+            )
+            tail_miss_n = (
+                max(0, total_pulses - int(tid[-1]))
+                if (sync_mode != "independent" and len(tid) == len(clk) and total_pulses > 0)
+                else 0
+            )
+            t_rel = lead_miss_n * quantum_s + rel_s
+            knot_t = np.maximum.accumulate(np.concatenate([t_rel, [t_rel[-1] + tail_dt_s]]))
+            knot_f = np.arange(len(clk) + 1, dtype=np.float64)
+            total_span_s = float(knot_t[-1] + tail_miss_n * quantum_s)
+            duration_s = max(duration_s, total_span_s)
+
+            full_secs = int(np.floor(total_span_s))
+            rem_s = total_span_s - full_secs
+            edges = np.arange(full_secs + 1, dtype=np.float64)
+            if rem_s >= 0.5:
+                edges = np.append(edges, total_span_s)
+            if len(edges) >= 2:
+                sec_bins = np.diff(np.interp(edges, knot_t, knot_f)) / np.diff(edges)
+                fps_1s_traces[n] = sec_bins
                 w1_stats = {
-                    "windows": full_secs,
+                    "windows": int(len(sec_bins)),
                     "min_fps": round(float(sec_bins.min()), 2),
                     "mean_fps": round(float(sec_bins.mean()), 3),
                     "std_fps": round(float(sec_bins.std()), 3),
@@ -352,7 +376,8 @@ def analyze_session(
             else:
                 w1_stats = None
 
-            full_mins = full_secs // 60
+            n_1s = len(fps_1s_traces.get(n, ()))
+            full_mins = n_1s // 60
             if full_mins >= 2 and n in fps_1s_traces:
                 min_bins = fps_1s_traces[n][: full_mins * 60].reshape(full_mins, 60).mean(axis=1)
                 w60_stats = {
@@ -515,6 +540,8 @@ def _render_summary_plot(
     # Panel 1: Windowed FPS Uniformity
     ax1 = axes[0]
     if fps_1s_traces:
+        y_lo = float(ov["target_fps"])
+        y_hi = float(ov["target_fps"])
         for idx, (n, vec) in enumerate(fps_1s_traces.items()):
             tx = (np.arange(len(vec), dtype=np.float64) + 0.5) / t_scale
             bx, bmed, bmin, bmax = _envelope_series(tx, vec, max_bins=900)
@@ -522,7 +549,13 @@ def _render_summary_plot(
             ax1.plot(bx, bmed, label=f"{n} (1s FPS)", color=col, linewidth=1.3)
             if len(vec) > 900:
                 ax1.fill_between(bx, bmin, bmax, color=col, alpha=0.15)
+            if len(vec):
+                y_lo = min(y_lo, float(np.min(vec)))
+                y_hi = max(y_hi, float(np.max(vec)))
         ax1.axhline(ov["target_fps"], color="#64748b", linestyle="--", linewidth=1.0, label=f"Target ({ov['target_fps']:g} Hz)")
+        pad = max(0.25, float(ov["target_fps"]) * 0.015, (y_hi - y_lo) * 0.20)
+        ax1.set_ylim(max(0.0, y_lo - pad), y_hi + pad)
+        ax1.ticklabel_format(axis="y", style="plain", useOffset=False)
         ax1.legend(loc="lower right", fontsize=8.5, ncol=min(4, len(fps_1s_traces) + 1))
     else:
         ax1.text(0.5, 0.5, "Recording shorter than 1.0 s (see Panel 2 for per-frame intervals)", ha="center", va="center", transform=ax1.transAxes, color="#64748b")

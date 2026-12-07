@@ -5,6 +5,8 @@ import re
 from threading import Event, Lock, Thread
 import time
 
+import numpy as np
+
 from .diagnostics import DIAG
 from .processing import mono8_lut, process_frame
 from .schema import RecordingSettings, SyncSettings, clamp_fps
@@ -317,11 +319,6 @@ class AcquisitionEngine:
                 disk_thread = Thread(target=disk_loop, daemon=True)
                 disk_thread.start()
 
-            self.origin_ns = time.monotonic_ns()
-            self.last_frame_ns = self.origin_ns
-            if writer is not None:
-                writer.root.attrs["capture_origin_ns"] = self.origin_ns
-
             for h in self.handles:
                 t = Thread(target=capture_loop, args=(h,), daemon=True)
                 t.start()
@@ -340,6 +337,11 @@ class AcquisitionEngine:
                                 pulse_us=self.sync.pulse_us,
                             )
                         )
+
+            self.origin_ns = time.monotonic_ns()
+            self.last_frame_ns = self.origin_ns
+            if writer is not None:
+                writer.root.attrs["capture_origin_ns"] = self.origin_ns
 
             self.state = "Live" if self.preview else "Recording"
             DIAG.info(
@@ -387,13 +389,19 @@ class AcquisitionEngine:
                     continue
 
                 elapsed_s = (time.monotonic_ns() - self.origin_ns) / 1e9
-                duration_done = self.recording.seconds > 0 and elapsed_s >= self.recording.seconds
                 target_done = (
                     self.sync.mode != "independent"
                     and not self.rate_changed
                     and self.target_pulses > 0
                     and count >= self.target_pulses
                 )
+                use_pulse_target = (
+                    self.sync.mode != "independent"
+                    and not self.rate_changed
+                    and self.target_pulses > 0
+                )
+                duration_limit_s = (self.recording.seconds + 1.5) if use_pulse_target else self.recording.seconds
+                duration_done = self.recording.seconds > 0 and elapsed_s >= duration_limit_s
 
                 if (self.cancel.is_set() or duration_done or target_done) and not self._stopping:
                     with self._lock:
@@ -466,6 +474,24 @@ class AcquisitionEngine:
 
             if not issues.empty() and not self.error:
                 self.error = issues.get()
+
+            if writer is not None and self.sync.mode == "daisy_chain" and len(self.handles) > 1:
+                # If PCO_RecorderStopRecord halted Master mid-exposure right after SMA #4 rose,
+                # trim any trailing Slave frame beyond Master's authoritative pulse count.
+                head_name = self.handles[0].config.view_name
+                head_n = writer.counts.get(head_name, 0)
+                if head_n > 0:
+                    self.pulses_sent = head_n
+                    for h in self.handles[1:]:
+                        sname = h.config.view_name
+                        sn = writer.counts.get(sname, 0)
+                        if sn > 0:
+                            tids = writer.arrays[sname]["trigger_id"][:sn]
+                            keep_n = int(np.sum(tids <= head_n))
+                            if keep_n < sn:
+                                writer.counts[sname] = keep_n
+                                self.committed[sname] = keep_n
+                                self.received[sname] = min(self.received[sname], keep_n)
 
             if self.sync.mode != "independent" and not self.preview and self.pulses_sent > 0:
                 for n, saved_n in self.committed.items():
