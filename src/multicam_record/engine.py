@@ -89,7 +89,7 @@ class AcquisitionEngine:
 
         self.period_us = period_from_fps(self.sync.fps) if self.sync.mode != "independent" else 33_333
         self.target_pulses = (
-            max(1, round(recording.seconds * 1_000_000 / self.period_us))
+            max(1, round(recording.seconds * self.sync.fps))
             if (not self.preview and self.sync.mode != "independent" and recording.seconds > 0)
             else 0
         )
@@ -204,6 +204,9 @@ class AcquisitionEngine:
                         continue
                     if ctrl is not None:
                         frame.trigger_id = ctrl.assign_trigger_id(name, seq_idx, frame)
+                        if frame.trigger_id == 0:
+                            self.received[name] = max(0, self.received[name] - 1)
+                            continue
                     seq_idx += 1
                     raw_bytes = frame.pixels.nbytes
                     saved_pixels = process_frame(frame.pixels, handle.config, self._frame_hook)
@@ -328,7 +331,7 @@ class AcquisitionEngine:
                 self._ctrl = ctrl
                 if not self.cancel.is_set():
                     self._clock_started = True
-                    ctrl.start_clock(0)
+                    ctrl.start_clock(self.target_pulses if not self.preview else 0)
                     if self.sync.mode != "independent":
                         self.schedule.append(
                             dict(
@@ -406,7 +409,8 @@ class AcquisitionEngine:
                     expected = {
                         n: max(0, self.pulses_sent - self.dropped.get(n, 0)) for n in self.received
                     }
-                    if all(self.received[n] >= expected[n] for n in self.received):
+                    head_ready = getattr(ctrl, "_head_drained", True)
+                    if head_ready and self.pulses_sent > 0 and all(self.received[n] >= expected[n] for n in self.received):
                         break
                     since_last_frame_s = (time.monotonic_ns() - self.last_frame_ns) / 1e9
                     limit_quiet = 0.12 if self.cancel.is_set() else quiet_window_s

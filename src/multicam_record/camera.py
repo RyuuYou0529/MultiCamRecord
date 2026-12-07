@@ -86,8 +86,15 @@ def _open_usb_camera(serial: int | None = None):
         return UsbCamera(**kwargs)
 
 
-def _config_signature(cfg: CameraConfig, sync_mode: str, global_fps: int) -> tuple:
+def _config_signature(
+    cfg: CameraConfig,
+    sync_mode: str,
+    global_fps: int,
+    *,
+    is_chain_head: bool = False,
+) -> tuple:
     effective_rate = clamp_fps(cfg.target_fps if sync_mode == "independent" else global_fps)
+    daisy_master = bool(sync_mode == "daisy_chain" and is_chain_head)
     return (
         cfg.shutter_mode,
         cfg.binning,
@@ -99,7 +106,8 @@ def _config_signature(cfg: CameraConfig, sync_mode: str, global_fps: int) -> tup
         round(cfg.exposure_ms, 5),
         round(cfg.delay_ms, 5),
         sync_mode,
-        effective_rate if (cfg.auto_exposure or sync_mode == "independent") else 0,
+        daisy_master,
+        effective_rate if (cfg.auto_exposure or sync_mode == "independent" or daisy_master) else 0,
     )
 
 
@@ -118,6 +126,7 @@ class PcoCameraHandle:
         self.next_beat_ns = 0
         self._preview_recoveries = 0
         self._streaming = False
+        self._halted = False
         self._applied_sig: tuple | None = None
         self._ceiling_sig: tuple | None = None
         self._ceiling_fps: float | None = None
@@ -264,8 +273,10 @@ class PcoCameraHandle:
     def apply_config(
         self,
         target: CameraConfig,
-        sync_mode: str = "software",
+        sync_mode: str = "daisy_chain",
         global_fps: int = DEFAULT_FPS,
+        *,
+        is_chain_head: bool = False,
     ) -> CameraConfig:
         with self._lock:
             self._stop_if_needed()
@@ -300,7 +311,8 @@ class PcoCameraHandle:
 
             rate_hz = clamp_fps(target.target_fps if sync_mode == "independent" else global_fps)
             period_s = 1.0 / rate_hz
-            external = sync_mode != "independent"
+            daisy_master = bool(sync_mode == "daisy_chain" and is_chain_head)
+            external = sync_mode != "independent" and not daisy_master
             target_trigger = "external exposure start & software trigger" if external else "auto sequence"
 
             original = self.actual_raw or self.device.configuration
@@ -348,7 +360,9 @@ class PcoCameraHandle:
                         if shutter_now == "rolling shutter"
                         else max(0.001, min_coc_s - probe_min_s)
                     )
-                    base_cycle_s = max(0.001, pure_readout_s + (0.00055 if external else 0.0))
+                    # Keep external-equivalent ceiling awareness even on daisy_master so UI & exposure stay consistent
+                    ext_equiv = external or daisy_master
+                    base_cycle_s = max(0.001, pure_readout_s + (0.00055 if ext_equiv else 0.0))
                     ceiling_fps = 1.0 / base_cycle_s
                     self._ceiling_sig = wanted_ceiling_sig
                     self._ceiling_fps = ceiling_fps
@@ -359,7 +373,7 @@ class PcoCameraHandle:
             readout_s = (1.0 / ceiling_fps) if (ceiling_fps and ceiling_fps > 0) else 0.025
 
             if target.auto_exposure:
-                if external:
+                if external or daisy_master:
                     headroom_s = period_s - readout_s
                     if sync_mode == "software":
                         # Software USB trigger shares the USB 3.0 bus & SC2_Cam mutex with 2 MiB image
@@ -370,18 +384,24 @@ class PcoCameraHandle:
                             guard_s = min(0.0120, max(0.0105, headroom_s * 0.65))
                             probe_exp_s = min(max(headroom_s - guard_s, min_exp_s), max_exp_s)
                     else:
-                        # Hardware SMA trigger (Daisy Chain / Pico) bypasses USB; 1.05–2.5 ms guard suffices.
+                        # Hardware SMA trigger (Daisy Chain head/slave & Pico): low motion blur & clean SMA #4 LOW phase.
                         if headroom_s <= min_exp_s + 0.00105:
                             probe_exp_s = min_exp_s
                         else:
                             guard_s = min(0.0025, max(0.00105, headroom_s * 0.40))
                             probe_exp_s = min(max(headroom_s - guard_s, min_exp_s), max_exp_s)
+                        if daisy_master:
+                            probe_exp_s = min(probe_exp_s, max(min_exp_s, period_s - 0.005))
                 else:
                     probe_exp_s = min(max(auto_exposure_budget_ms(rate_hz) / 1000.0, min_exp_s), max_exp_s)
                 probe_del_s = 0.0
             else:
                 probe_exp_s = min(max(float(target.exposure_ms) / 1000.0, min_exp_s), max_exp_s)
-                probe_del_s = min(max(float(target.delay_ms) / 1000.0, min_del_s), max_del_s)
+                if daisy_master:
+                    probe_exp_s = min(probe_exp_s, max(min_exp_s, period_s - 0.002))
+                    probe_del_s = 0.0
+                else:
+                    probe_del_s = min(max(float(target.delay_ms) / 1000.0, min_del_s), max_del_s)
 
             patch = {}
             if binning_changed and not need_ceiling_probe:
@@ -405,29 +425,30 @@ class PcoCameraHandle:
                 self.device.configuration = patch
                 self._trigger_cached = target_trigger
 
-            if target.auto_exposure:
+            if target.auto_exposure or daisy_master:
                 try:
                     coc_s = float(self.device.sdk.get_coc_runtime().get("coc runtime", 0.0))
                 except Exception:
                     coc_s = 0.0
-                if sync_mode == "software":
-                    guard_check_s = 0.0105 if (period_s - readout_s) > (min_exp_s + 0.0105) else 0.00105
-                elif external:
-                    guard_check_s = 0.00105
-                else:
-                    guard_check_s = 0.0015
-                safe_period_s = max(min_exp_s, period_s - guard_check_s)
-                # Ensure hardware-reported coc_s (and readout_s + exp_s in external mode) fits inside safe_period_s
-                busy_s = max(coc_s, (readout_s + probe_exp_s) if external else coc_s)
-                if busy_s > safe_period_s and probe_exp_s > min_exp_s:
-                    trimmed_s = max(min_exp_s, probe_exp_s - (busy_s - safe_period_s))
-                    if abs(trimmed_s - probe_exp_s) > 1e-5:
-                        self.device.configuration = {"exposure time": trimmed_s}
-                        try:
-                            coc_s = float(self.device.sdk.get_coc_runtime().get("coc runtime", 0.0))
-                        except Exception:
-                            pass
-                if not external and coc_s > 0 and period_s > coc_s + 1e-5:
+                if target.auto_exposure:
+                    if sync_mode == "software":
+                        guard_check_s = 0.0105 if (period_s - readout_s) > (min_exp_s + 0.0105) else 0.00105
+                    elif external:
+                        guard_check_s = 0.00105
+                    else:
+                        guard_check_s = 0.0015
+                    safe_period_s = max(min_exp_s, period_s - guard_check_s)
+                    busy_s = max(coc_s, (readout_s + probe_exp_s) if external else coc_s)
+                    if busy_s > safe_period_s and probe_exp_s > min_exp_s:
+                        trimmed_s = max(min_exp_s, probe_exp_s - (busy_s - safe_period_s))
+                        if abs(trimmed_s - probe_exp_s) > 1e-5:
+                            self.device.configuration = {"exposure time": trimmed_s}
+                            try:
+                                coc_s = float(self.device.sdk.get_coc_runtime().get("coc runtime", 0.0))
+                            except Exception:
+                                pass
+                # Pace internal-clock cameras (Independent or Daisy Chain FPGA Master) via exact hardware delay
+                if not external and coc_s > 0 and period_s > coc_s + 1e-6:
                     auto_del_s = min(max(period_s - coc_s, min_del_s), max_del_s)
                     self.device.configuration = {"delay time": auto_del_s}
 
@@ -441,15 +462,17 @@ class PcoCameraHandle:
             )
             self._init_static_acquisition_flags()
             out = self.readback(intrinsic_ceiling_fps=ceiling_fps)
-            self._applied_sig = _config_signature(out, sync_mode, global_fps)
+            self._applied_sig = _config_signature(out, sync_mode, global_fps, is_chain_head=is_chain_head)
             DIAG.debug(
                 "camera",
                 f"Configured {out.view_name} ({self.serial})",
                 sync=sync_mode,
+                daisy_master=daisy_master,
                 fps=rate_hz,
                 roi=out.roi,
                 binning=out.binning,
                 exp_ms=round(out.effective_exposure_ms, 3),
+                delay_ms=round(out.effective_delay_ms, 3),
                 ceiling_fps=round(out.estimated_fps or 0.0, 2),
                 bits=out.bits,
             )
@@ -484,15 +507,21 @@ class PcoCameraHandle:
         is_chain_sender: bool = False,
         sync_clock: bool = True,
     ) -> CameraConfig:
-        wanted_sig = _config_signature(self.config, sync_mode, global_fps)
+        wanted_sig = _config_signature(self.config, sync_mode, global_fps, is_chain_head=is_chain_head)
         if self._applied_sig != wanted_sig:
-            self.apply_config(self.config, sync_mode=sync_mode, global_fps=global_fps)
+            self.apply_config(
+                self.config,
+                sync_mode=sync_mode,
+                global_fps=global_fps,
+                is_chain_head=is_chain_head,
+            )
 
         with self._lock:
             self._stop_if_needed()
             self._init_static_acquisition_flags()
 
-            external = sync_mode != "independent"
+            daisy_master = bool(sync_mode == "daisy_chain" and is_chain_head)
+            external = sync_mode != "independent" and not daisy_master
             target_trigger = "external exposure start & software trigger" if external else "auto sequence"
             if self._trigger_cached != target_trigger:
                 self.device.configuration = {"trigger": target_trigger}
@@ -543,6 +572,7 @@ class PcoCameraHandle:
             self.preview_mode = bool(preview)
             self.last_image_count = 0
             self._preview_recoveries = 0
+            self._halted = False
             if preview:
                 self._fifo_stream = False
                 self.device.record(number_of_images=4, mode="ring buffer")
@@ -558,6 +588,22 @@ class PcoCameraHandle:
                     self.device.record(number_of_images=32, mode="ring buffer")
             self._streaming = True
 
+    def halt_acquisition(self) -> None:
+        """Stop sensor exposure/trigger output immediately while leaving buffered FIFO frames readable."""
+        with self._lock:
+            self._halted = True
+            try:
+                if getattr(self.device, "rec", None) is not None and getattr(self.device.rec, "recorder_handle", None) is not None:
+                    if self.device.rec.recorder_handle.value is not None:
+                        self.device.rec.stop_record()
+                        return
+                self.device.stop()
+            except Exception:
+                try:
+                    self.device.sdk.set_recording_state("off")
+                except Exception:
+                    pass
+
     def proc_count(self) -> int:
         return int(self.device.rec.get_status()["dwProcImgCount"])
 
@@ -566,6 +612,10 @@ class PcoCameraHandle:
         return res.get("triggered") == "successful"
 
     def read_frame(self, want_image: bool = True) -> tuple[int, Frame | None]:
+        if not self._streaming:
+            time.sleep(0.002)
+            return 0, None
+
         # Yield USB / PCO DLL lock right around a scheduled software trigger beat so force_trigger()
         # never queues behind a 2 MiB PCO_RecorderCopyImage call (16-frame RAM FIFO holds frames safely).
         beat_ns = self.next_beat_ns
@@ -594,6 +644,9 @@ class PcoCameraHandle:
         count = int(status["dwProcImgCount"])
         if not count or (not self._fifo_stream and count == self.last_image_count):
             if not status["bIsRunning"]:
+                if self._halted:
+                    time.sleep(0.003)
+                    return 0, None
                 raise RuntimeError(f"{self.config.view_name} ({self.serial}): camera stopped")
             time.sleep(0.004 if self.preview_mode else 0.0015)
             return 0, None
@@ -626,6 +679,7 @@ class PcoCameraHandle:
         with self._lock:
             _ensure_stopped(self.device)
             self._streaming = False
+            self._halted = False
 
     def close(self) -> None:
         with self._lock:
@@ -705,17 +759,31 @@ class CameraPool:
     def apply_configs(
         self,
         configs: list[CameraConfig],
-        sync_mode: str = "software",
+        sync_mode: str = "daisy_chain",
         global_fps: int = DEFAULT_FPS,
     ) -> list[CameraConfig]:
         if not configs:
             return []
 
+        merged_view = {ser: h.config for ser, h in self.handles.items()}
+        for cfg in configs:
+            merged_view[cfg.serial] = cfg
+        active_sorted = sorted(
+            (c for c in merged_view.values() if c.active),
+            key=lambda c: (c.chain_order if c.chain_order > 0 else 9999, c.serial),
+        )
+        head_serial = active_sorted[0].serial if active_sorted else None
+
         def _apply_one(cfg: CameraConfig) -> CameraConfig:
             handle = self.handles.get(cfg.serial)
             if handle is None:
                 raise RuntimeError(f"Camera {cfg.serial} disconnected; scan again")
-            return handle.apply_config(cfg, sync_mode=sync_mode, global_fps=global_fps)
+            return handle.apply_config(
+                cfg,
+                sync_mode=sync_mode,
+                global_fps=global_fps,
+                is_chain_head=(sync_mode == "daisy_chain" and cfg.serial == head_serial),
+            )
 
         with ThreadPoolExecutor(max_workers=max(1, len(configs))) as pool:
             futures = [pool.submit(_apply_one, c) for c in configs]

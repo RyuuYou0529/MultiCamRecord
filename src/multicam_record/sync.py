@@ -70,14 +70,19 @@ def _elevate_thread_priority() -> None:
 
 
 def _min_safe_gap_ns(handles, period_ns: int) -> int:
-    """Compute minimum post-trigger recovery gap so an OS stall never fires a doomed catch-up beat."""
+    """
+    Compute minimum post-trigger recovery gap so a genuine OS stall never fires a doomed catch-up beat,
+    while capping strictly below period_ns (<= 97%) so sub-millisecond spin-wait jitter snaps back
+    onto the exact phase-locked nanosecond grid without cumulative drift.
+    """
     busy_ns = 0
     for h in handles:
         cfg = h.config
         base_s = (1.0 / cfg.estimated_fps) if (cfg.estimated_fps and cfg.estimated_fps > 0) else 0.025
         exp_s = max(0.0, float(cfg.effective_exposure_ms) / 1000.0)
-        busy_ns = max(busy_ns, int((base_s + exp_s + 0.0020) * 1e9))
-    return min(period_ns, max(busy_ns, int(period_ns * 0.85)))
+        busy_ns = max(busy_ns, int((base_s + exp_s + 0.0008) * 1e9))
+    max_cap_ns = int(period_ns * 0.97)
+    return min(max_cap_ns, max(busy_ns, int(period_ns * 0.85)))
 
 
 def _sleep_until_ns(deadline_ns: int, stop_event: Event) -> bool:
@@ -492,7 +497,11 @@ class SoftwareSyncController:
     def _clock_loop(self, target_pulses: int) -> None:
         _elevate_thread_priority()
         with _WinTimerResolution():
-            next_ns = time.perf_counter_ns() + 2_000_000
+            phase_origin_ns = time.perf_counter_ns() + 2_000_000
+            phase_step = 0
+            with self._lock:
+                phase_fps = self.fps
+            next_ns = phase_origin_ns
             for h in self._handles:
                 h.next_beat_ns = next_ns
             while not self._stop.is_set():
@@ -504,17 +513,27 @@ class SoftwareSyncController:
                     self._beat_ns = fired_ns
                     self._pulses_sent = self._beat_id
                     pulse_num = self._pulses_sent
-                    period_ns = self.period_us * 1000
+                    cur_fps = self.fps
                     self._cond.notify_all()
                 if target_pulses > 0 and pulse_num >= target_pulses:
                     break
-                safe_gap_ns = _min_safe_gap_ns(self._handles, period_ns)
-                next_ns += period_ns
+                if cur_fps != phase_fps:
+                    phase_fps = cur_fps
+                    phase_origin_ns = fired_ns
+                    phase_step = 0
+                phase_step += 1
+                ideal_period_ns = round(1_000_000_000 / phase_fps)
+                safe_gap_ns = _min_safe_gap_ns(self._handles, ideal_period_ns)
+                next_ns = phase_origin_ns + round(phase_step * 1_000_000_000 / phase_fps)
                 if next_ns < fired_ns + safe_gap_ns:
                     next_ns = fired_ns + safe_gap_ns
+                    phase_origin_ns = next_ns
+                    phase_step = 0
                 now_ns = time.perf_counter_ns()
-                if now_ns > next_ns + period_ns:
-                    next_ns = now_ns + period_ns
+                if now_ns > next_ns + ideal_period_ns:
+                    next_ns = now_ns + ideal_period_ns
+                    phase_origin_ns = next_ns
+                    phase_step = 0
                 for h in self._handles:
                     h.next_beat_ns = next_ns
         for h in self._handles:
@@ -574,7 +593,11 @@ class SoftwareSyncController:
 
 
 class DaisyChainSyncController:
-    """Workstation paces Head (#1) via precision force_trigger; SMA #4 -> SMA #1 cascades downstream."""
+    """
+    Hardware FPGA master-slave daisy-chain controller (Scheme B):
+    Head (#1) runs in internal `auto sequence` crystal-timed mode and drives downstream cameras
+    via SMA #4 (Status Expos) -> SMA #1 (Exp Trig In); USB only starts and stops acquisition.
+    """
 
     mode = "daisy_chain"
 
@@ -582,18 +605,30 @@ class DaisyChainSyncController:
         self.fps = clamp_fps(fps)
         self.period_us = period_from_fps(self.fps)
         self._lock = Lock()
-        self._stop = Event()
         self._handles = []
-        self._master: Thread | None = None
+        self._preview = False
+        self._head_name = ""
+        self._head_fid0: int | None = None
+        self._head_pulses = 0
         self._pulses_sent = 0
+        self._target_pulses = 0
         self._idle = True
-        self._accepted_pulses: list[int] = []
-        self._missed_head = 0
+        self._stopping_head = False
+        self._head_drained = False
         self._last_hw_ns: dict[str, int] = {}
         self._last_assigned: dict[str, int] = {}
 
     def prepare(self, handles, preview: bool) -> None:
         self._handles = list(handles)
+        self._preview = bool(preview)
+        self._head_name = self._handles[0].config.view_name if self._handles else ""
+        self._head_fid0 = None
+        self._head_pulses = 0
+        self._pulses_sent = 0
+        self._stopping_head = False
+        self._head_drained = False
+        self._last_hw_ns.clear()
+        self._last_assigned.clear()
         n = len(self._handles)
         with ThreadPoolExecutor(max_workers=max(1, n)) as pool:
             futs = [
@@ -612,49 +647,42 @@ class DaisyChainSyncController:
                 f.result()
 
     def start_streams(self, handles, preview: bool) -> None:
-        for h in reversed(handles):
+        # Arm downstream SMA slaves first so every slave is waiting on SMA #1 before Master starts
+        for h in reversed(handles[1:]):
             h.start_stream(preview)
 
-    def _clock_loop(self, target_pulses: int) -> None:
-        _elevate_thread_priority()
-        head = self._handles[0]
-        with _WinTimerResolution():
-            next_ns = time.perf_counter_ns() + 2_000_000
-            head.next_beat_ns = next_ns
-            while not self._stop.is_set():
-                if not _sleep_until_ns(next_ns, self._stop):
-                    break
-                fired_ns = time.perf_counter_ns()
-                with self._lock:
-                    self._pulses_sent += 1
-                    pulse_id = self._pulses_sent
-                    period_ns = self.period_us * 1000
-                ok, _ = _force_trigger_with_retry(head, self._stop, fired_ns)
-                with self._lock:
-                    if ok:
-                        self._accepted_pulses.append(pulse_id)
-                    else:
-                        self._missed_head += 1
-                if target_pulses > 0 and pulse_id >= target_pulses:
-                    break
-                safe_gap_ns = _min_safe_gap_ns(self._handles, period_ns)
-                next_ns += period_ns
-                if next_ns < fired_ns + safe_gap_ns:
-                    next_ns = fired_ns + safe_gap_ns
-                now_ns = time.perf_counter_ns()
-                if now_ns > next_ns + period_ns:
-                    next_ns = now_ns + period_ns
-                head.next_beat_ns = next_ns
-        head.next_beat_ns = 0
-        with self._lock:
-            self._idle = True
-            self._stop.set()
-
     def start_clock(self, target_pulses: int = 0) -> None:
-        self._stop.clear()
-        self._idle = False
-        self._master = Thread(target=self._clock_loop, args=(target_pulses,), daemon=True)
-        self._master.start()
+        with self._lock:
+            self._target_pulses = max(0, int(target_pulses))
+            self._stopping_head = False
+            self._head_drained = False
+            self._idle = False
+        if self._handles:
+            self._handles[0].start_stream(self._preview)
+
+    def _halt_head_once(self) -> None:
+        head = self._handles[0] if self._handles else None
+        do_halt = False
+        with self._lock:
+            if not self._stopping_head:
+                self._stopping_head = True
+                self._idle = True
+                do_halt = True
+        if do_halt and head is not None:
+            head.halt_acquisition()
+
+    def _refresh_head_drain_state(self) -> None:
+        if not self._stopping_head or self._head_drained or not self._handles:
+            return
+        head = self._handles[0]
+        try:
+            st = head.device.rec.get_status()
+            fifo_left = int(st["dwProcImgCount"]) if getattr(head, "_fifo_stream", False) else 0
+            if not st["bIsRunning"] and fifo_left == 0:
+                with self._lock:
+                    self._head_drained = True
+        except Exception:
+            pass
 
     def update_rate(self, fps: int, pulse_us: int | None = None, channels=None) -> None:
         hz = clamp_fps(fps)
@@ -664,41 +692,62 @@ class DaisyChainSyncController:
             self.period_us = new_period
 
     def status(self) -> tuple[bool, int, dict[str, int]]:
+        self._refresh_head_drain_state()
         with self._lock:
-            missed = {}
-            if self._missed_head and self._handles:
-                for h in self._handles:
-                    missed[h.config.view_name] = self._missed_head
-            return self._idle, self._pulses_sent, missed
+            return self._idle, self._pulses_sent, {}
 
     def assign_trigger_id(self, view_name: str, seq_index: int, frame) -> int:
+        self._refresh_head_drain_state()
+        halt_needed = False
         with self._lock:
             prev_id = self._last_assigned.get(view_name, 0)
             prev_hw = self._last_hw_ns.get(view_name, -1)
-            base_id = (
-                self._accepted_pulses[seq_index]
-                if seq_index < len(self._accepted_pulses)
-                else max(prev_id + 1, seq_index + 1)
-            )
-            if prev_hw > 0 and frame.hardware_time_ns > prev_hw:
-                dt_us = (frame.hardware_time_ns - prev_hw) / 1000.0
-                hop = max(1, round(dt_us / max(1, self.period_us)))
-                candidate = prev_id + hop
-                if candidate > base_id and candidate <= max(self._pulses_sent, base_id):
-                    base_id = candidate
-            assigned = max(prev_id + 1, base_id)
-            self._last_assigned[view_name] = assigned
-            if frame.hardware_time_ns > 0:
-                self._last_hw_ns[view_name] = frame.hardware_time_ns
-            return assigned
+            ideal_period_us = 1_000_000.0 / max(1, self.fps)
+
+            if view_name == self._head_name:
+                if self._head_fid0 is None:
+                    self._head_fid0 = frame.camera_frame_id if frame.camera_frame_id > 0 else 1
+                if not self._preview and frame.camera_frame_id >= self._head_fid0:
+                    assigned = int(frame.camera_frame_id - self._head_fid0 + 1)
+                else:
+                    assigned = seq_index + 1
+                assigned = max(prev_id + 1, assigned)
+                if self._target_pulses > 0 and assigned > self._target_pulses:
+                    halt_needed = True
+                    assigned = 0
+                else:
+                    self._head_pulses = max(self._head_pulses, assigned)
+                    self._pulses_sent = max(self._pulses_sent, self._head_pulses)
+                    if self._target_pulses > 0 and self._head_pulses >= self._target_pulses:
+                        halt_needed = True
+            else:
+                hop = 1
+                if prev_hw > 0 and frame.hardware_time_ns > prev_hw:
+                    dt_us = (frame.hardware_time_ns - prev_hw) / 1000.0
+                    hop = max(1, round(dt_us / ideal_period_us))
+                assigned = prev_id + hop
+                if self._target_pulses > 0 and assigned > self._target_pulses:
+                    assigned = 0
+                elif self._stopping_head and self._head_drained and self._head_pulses > 0 and assigned > self._head_pulses:
+                    # Trim trailing slave frame triggered at the exact microsecond Master halted
+                    assigned = 0
+                elif not self._stopping_head:
+                    self._pulses_sent = max(self._pulses_sent, assigned)
+
+            if assigned > 0:
+                self._last_assigned[view_name] = assigned
+                if frame.hardware_time_ns > 0:
+                    self._last_hw_ns[view_name] = frame.hardware_time_ns
+
+        if halt_needed:
+            self._halt_head_once()
+        return assigned
 
     def stop_clock(self) -> int:
-        self._stop.set()
-        if self._master and self._master.is_alive():
-            self._master.join(timeout=2.0)
+        self._halt_head_once()
+        self._refresh_head_drain_state()
         with self._lock:
-            self._idle = True
-            return self._pulses_sent
+            return self._head_pulses or self._pulses_sent
 
     def stop_streams(self, handles) -> None:
         for h in handles:
