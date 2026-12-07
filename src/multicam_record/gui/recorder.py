@@ -1935,7 +1935,7 @@ class RecorderWindow(W.QMainWindow):
             f"Elapsed: {elapsed_s:.1f} s  ·  Pulses: {pulses_txt}",
         )
 
-        used_m = (eng.buffer.used / 2**20) if eng is not None else 0.0
+        used_m = ((eng.buffer.used + eng.pending_bytes) / 2**20) if eng is not None else 0.0
         cap_m = (eng.buffer.capacity / 2**20) if eng is not None else (self.sp_buffer.value() * 1024.0)
         peak_m = (eng.buffer.peak / 2**20) if eng is not None else 0.0
         disk_r = (self._write_rate / 2**20) if (eng is not None and not eng.preview) else 0.0

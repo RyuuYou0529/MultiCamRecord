@@ -38,7 +38,7 @@ class FrameBuffer(Queue):
 def build_session_path(folder: str | Path, prefix: str = "") -> Path:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     clean = re.sub(r"[^\w\-]+", "_", (prefix or "").strip()).strip("_")
-    base = f"{stamp}_{clean}" if clean else stamp
+    base = f"{clean}_{stamp}" if clean else stamp
     root = Path(folder)
     candidate = root / f"{base}.zarr"
     idx = 2
@@ -123,6 +123,7 @@ class AcquisitionEngine:
         self.live_fps = {n: 0.0 for n in names}
         self.errors: dict[str, str] = {}
         self.pulses_sent = 0
+        self.pending_bytes = 0
         self.schedule: list[dict] = []
         self.events: list[dict] = []
         self.store = None
@@ -222,31 +223,39 @@ class AcquisitionEngine:
 
         def disk_loop() -> None:
             pending = {h.config.view_name: [] for h in self.handles}
+            pending_sz = {h.config.view_name: 0 for h in self.handles}
             try:
                 while True:
                     entry = self.buffer.get()
                     if entry is None:
                         break
-                    name, frame, _ = entry
+                    name, frame, fbytes = entry
                     batch = pending[name]
                     batch.append(frame)
+                    pending_sz[name] += fbytes
+                    self.pending_bytes += fbytes
+                    self.buffer.peak = max(self.buffer.peak, self.buffer.used + self.pending_bytes)
                     if len(batch) >= writer.batch:
                         t_w0 = time.perf_counter()
                         writer.append(name, batch)
                         dt_w = time.perf_counter() - t_w0
-                        if dt_w > 0.25:
+                        if dt_w > 0.60:
                             DIAG.anomaly(
                                 f"slow_disk_{name}",
                                 "disk",
-                                f"Slow chunk write on {name}: {dt_w*1000:.1f} ms",
-                                buf_mib=round(self.buffer.used / 2**20, 1),
+                                f"Slow shard write on {name}: {dt_w*1000:.1f} ms",
+                                buf_mib=round((self.buffer.used + self.pending_bytes) / 2**20, 1),
                             )
                         self.committed[name] = writer.counts[name]
+                        self.pending_bytes = max(0, self.pending_bytes - pending_sz[name])
+                        pending_sz[name] = 0
                         batch.clear()
                 for name, batch in pending.items():
                     if batch:
                         writer.append(name, batch)
                         self.committed[name] = writer.counts[name]
+                        self.pending_bytes = max(0, self.pending_bytes - pending_sz[name])
+                        pending_sz[name] = 0
             except Exception as exc:
                 issues.put(f"Write failed: {exc}")
                 writer_failed.set()

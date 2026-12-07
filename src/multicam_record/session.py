@@ -1,219 +1,26 @@
 from dataclasses import asdict
 from datetime import datetime, timezone
 from fractions import Fraction
-import json
 from pathlib import Path
 from threading import Lock
 import time
+
 import numpy as np
+import zarr
+from zarr.storage import LocalStore
 
 from .processing import display_gray8
-from .schema import SCHEMA_VERSION, TIME_FIELDS
-
-
-def _probe_zarr():
-    try:
-        import zarr
-        return zarr
-    except ImportError:
-        return None
-
-
-# ---------------------------------------------------------------------------
-# Spec-Compliant Native Zarr v3 Fallback (used if OS policy blocks numcodecs)
-# ---------------------------------------------------------------------------
-
-
-class _NativeStoreCounter:
-    def __init__(self):
-        self.bytes_written = 0
-        self._lock = Lock()
-
-    def add(self, n: int) -> None:
-        with self._lock:
-            self.bytes_written += int(n)
-
-
-class _NativeV3Attrs(dict):
-    def __init__(self, node_dir: Path, node_type: str, counter: _NativeStoreCounter | None = None, extra: dict | None = None):
-        self._file = node_dir / "zarr.json"
-        self._node_type = node_type
-        self._counter = counter
-        self._extra = extra or {}
-        if self._file.exists():
-            doc = json.loads(self._file.read_text(encoding="utf-8"))
-            super().__init__(doc.get("attributes", {}))
-            self._extra = {k: v for k, v in doc.items() if k not in ("zarr_format", "node_type", "attributes")}
-        else:
-            super().__init__()
-            self._flush()
-
-    def _flush(self) -> None:
-        self._file.parent.mkdir(parents=True, exist_ok=True)
-        doc = {"zarr_format": 3, "node_type": self._node_type, **self._extra, "attributes": dict(self)}
-        raw = json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8")
-        self._file.write_bytes(raw)
-        if self._counter is not None:
-            self._counter.add(len(raw))
-
-    def __setitem__(self, key, value):
-        super().__setitem__(key, value)
-        self._flush()
-
-    def update(self, *args, **kwargs):
-        super().update(*args, **kwargs)
-        self._flush()
-
-
-class _NativeV3Array:
-    def __init__(
-        self,
-        arr_dir: Path,
-        *,
-        shape: tuple[int, ...] | None = None,
-        chunks: tuple[int, ...] | None = None,
-        dtype: str = "uint16",
-        fill_value: int = 0,
-        counter: _NativeStoreCounter | None = None,
-    ):
-        self._dir = arr_dir
-        self._counter = counter
-        meta_file = arr_dir / "zarr.json"
-        if shape is not None and chunks is not None:
-            self.shape = tuple(int(x) for x in shape)
-            self.chunks = tuple(int(x) for x in chunks)
-            self.dtype = np.dtype(dtype)
-            self.fill_value = int(fill_value)
-            extra = self._meta_dict()
-            self.attrs = _NativeV3Attrs(arr_dir, "array", counter=counter, extra=extra)
-        else:
-            doc = json.loads(meta_file.read_text(encoding="utf-8"))
-            self.shape = tuple(int(x) for x in doc["shape"])
-            self.chunks = tuple(int(x) for x in doc["chunk_grid"]["configuration"]["chunk_shape"])
-            self.dtype = np.dtype(doc["data_type"])
-            self.fill_value = int(doc.get("fill_value", 0))
-            self.attrs = _NativeV3Attrs(arr_dir, "array", counter=counter)
-
-    def _meta_dict(self) -> dict:
-        dt_name = str(self.dtype)
-        codecs = (
-            [{"name": "bytes", "configuration": {"endian": "little"}}]
-            if self.dtype.itemsize > 1
-            else [{"name": "bytes"}]
-        )
-        return {
-            "shape": list(self.shape),
-            "data_type": dt_name,
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": list(self.chunks)}},
-            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-            "fill_value": self.fill_value,
-            "codecs": codecs,
-        }
-
-    def resize(self, new_shape: tuple[int, ...]) -> None:
-        self.shape = tuple(int(x) for x in new_shape)
-        self.attrs._extra = self._meta_dict()
-        self.attrs._flush()
-
-    def _chunk_path(self, t_chunk: int) -> Path:
-        suffix = "/".join(["0"] * (len(self.shape) - 1))
-        rel = f"c/{t_chunk}/{suffix}" if suffix else f"c/{t_chunk}"
-        return self._dir / rel
-
-    def _read_chunk(self, t_chunk: int) -> np.ndarray:
-        p = self._chunk_path(t_chunk)
-        if not p.exists():
-            return np.full(self.chunks, self.fill_value, dtype=self.dtype)
-        return np.frombuffer(p.read_bytes(), dtype=self.dtype).reshape(self.chunks).copy()
-
-    def _write_chunk(self, t_chunk: int, buf: np.ndarray) -> None:
-        p = self._chunk_path(t_chunk)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        raw = np.ascontiguousarray(buf, dtype=self.dtype).tobytes()
-        p.write_bytes(raw)
-        if self._counter is not None:
-            self._counter.add(len(raw))
-
-    def __setitem__(self, key, values):
-        arr = np.asarray(values, dtype=self.dtype)
-        start, stop = key.start or 0, key.stop
-        c_len = self.chunks[0]
-        c_first = start // c_len
-        c_last = (stop - 1) // c_len
-        for c_idx in range(c_first, c_last + 1):
-            c0 = c_idx * c_len
-            s0 = max(start, c0)
-            s1 = min(stop, c0 + c_len)
-            if s0 == c0 and s1 == c0 + c_len:
-                buf = arr[s0 - start : s1 - start]
-            else:
-                buf = self._read_chunk(c_idx)
-                buf[s0 - c0 : s1 - c0] = arr[s0 - start : s1 - start]
-            self._write_chunk(c_idx, buf)
-
-    def __getitem__(self, key):
-        c_len = self.chunks[0]
-        if isinstance(key, int):
-            buf = self._read_chunk(key // c_len)
-            return buf[key % c_len]
-        if isinstance(key, slice):
-            start = 0 if key.start is None else key.start
-            stop = self.shape[0] if key.stop is None else key.stop
-            if stop <= start:
-                return np.zeros((0,) + self.shape[1:], dtype=self.dtype)
-            out = np.empty((stop - start,) + self.shape[1:], dtype=self.dtype)
-            for c_idx in range(start // c_len, (stop - 1) // c_len + 1):
-                c0 = c_idx * c_len
-                s0 = max(start, c0)
-                s1 = min(stop, c0 + c_len)
-                buf = self._read_chunk(c_idx)
-                out[s0 - start : s1 - start] = buf[s0 - c0 : s1 - c0]
-            return out
-        raise TypeError(f"Unsupported index: {key!r}")
-
-
-class _NativeV3Group:
-    def __init__(self, group_dir: Path, counter: _NativeStoreCounter | None = None):
-        self._dir = group_dir
-        self._counter = counter
-        self.attrs = _NativeV3Attrs(group_dir, "group", counter=counter)
-
-    def create_group(self, name: str) -> "_NativeV3Group":
-        sub = self._dir / name
-        sub.mkdir(parents=True, exist_ok=True)
-        return _NativeV3Group(sub, counter=self._counter)
-
-    def create_array(self, name: str, *, shape, chunks, dtype, fill_value=0, compressors=None) -> _NativeV3Array:
-        sub = self._dir / name
-        sub.mkdir(parents=True, exist_ok=True)
-        return _NativeV3Array(sub, shape=shape, chunks=chunks, dtype=dtype, fill_value=fill_value, counter=self._counter)
-
-    def group_keys(self) -> list[str]:
-        out = []
-        if not self._dir.exists():
-            return out
-        for child in self._dir.iterdir():
-            meta = child / "zarr.json"
-            if child.is_dir() and meta.exists():
-                doc = json.loads(meta.read_text(encoding="utf-8"))
-                if doc.get("node_type") == "group":
-                    out.append(child.name)
-        return out
-
-    def __getitem__(self, name: str):
-        sub = self._dir / name
-        meta = sub / "zarr.json"
-        if not meta.exists():
-            raise KeyError(name)
-        doc = json.loads(meta.read_text(encoding="utf-8"))
-        if doc.get("node_type") == "group":
-            return _NativeV3Group(sub, counter=self._counter)
-        return _NativeV3Array(sub, counter=self._counter)
+from .schema import (
+    DEFAULT_CHUNK_FRAMES,
+    DEFAULT_SHARD_FRAMES,
+    DEFAULT_TIME_CHUNK,
+    SCHEMA_VERSION,
+    TIME_FIELD_DTYPES,
+    TIME_FIELDS,
+)
 
 
 def _make_metered_store(root, *, read_only: bool = False):
-    from zarr.storage import LocalStore
-
     class MeteredStore(LocalStore):
         def __init__(self, store_root, *, read_only: bool = False):
             super().__init__(store_root, read_only=read_only)
@@ -233,13 +40,8 @@ def _make_metered_store(root, *, read_only: bool = False):
     return MeteredStore(root, read_only=read_only)
 
 
-# ---------------------------------------------------------------------------
-# SessionWriter / SessionReader / Inspector
-# ---------------------------------------------------------------------------
-
-
 class SessionWriter:
-    """Write multi-camera frames and timestamps atomically by batch."""
+    """Write multi-camera frames and timestamps atomically in shard-aligned batches."""
 
     def __init__(
         self,
@@ -256,14 +58,15 @@ class SessionWriter:
     ):
         self.path = Path(path)
         self.path.mkdir(parents=True, exist_ok=False)
-        zarr = _probe_zarr()
-        use_compress = bool(compression and zarr is not None)
-        if zarr is not None:
-            self.store = _make_metered_store(self.path)
-            self.root = zarr.open_group(store=self.store, mode="a", zarr_format=3)
-        else:
-            self.store = _NativeStoreCounter()
-            self.root = _NativeV3Group(self.path, counter=self.store)
+        use_compress = bool(compression)
+        self.store = _make_metered_store(self.path)
+        self.root = zarr.open_group(store=self.store, mode="a", zarr_format=3)
+
+        self.shard_frames = DEFAULT_SHARD_FRAMES
+        self.chunk_frames = DEFAULT_CHUNK_FRAMES
+        self.time_chunk = DEFAULT_TIME_CHUNK
+        # Flush exactly one full shard per write during streaming to guarantee 1.0x write amplification
+        self.batch = self.shard_frames
 
         initial = max(1, int(planned_count))
         self.root.attrs.update(
@@ -279,6 +82,9 @@ class SessionWriter:
                 period_us=int(period_us),
                 pulse_us=int(pulse_us),
                 compression=use_compress,
+                shard_frames=self.shard_frames,
+                chunk_frames=self.chunk_frames,
+                time_chunk=self.time_chunk,
                 chain_order=[c.view_name for c in configs] if sync_mode == "daisy_chain" else [],
             )
         )
@@ -286,8 +92,7 @@ class SessionWriter:
         self.groups = {}
         self.arrays = {}
         self.counts = {}
-        self.batch = min(4, initial) if planned_count > 0 else 4
-        time_chunk = min(max(initial, 64), 1024) if planned_count <= 0 else min(initial, 1024)
+        codecs = [zarr.codecs.ZstdCodec(level=1)] if use_compress else []
 
         for cfg in configs:
             name = cfg.view_name
@@ -304,40 +109,49 @@ class SessionWriter:
                     "committed": 0,
                     "compression": use_compress,
                     "source_dtype": "uint16",
+                    "shard_frames": self.shard_frames,
+                    "chunk_frames": self.chunk_frames,
                     "hardware_clock": "camera calendar ns since 1970",
                     "host_clock": "monotonic ns at SDK delivery",
                 }
             )
             _, _, w, h = cfg.roi
-            codecs = [zarr.codecs.ZstdCodec(level=1)] if (zarr is not None and use_compress) else []
             arrays = {
                 "frames": group.create_array(
                     "frames",
                     shape=(initial, h, w),
-                    chunks=(self.batch, h, w),
+                    shards=(self.shard_frames, h, w),
+                    chunks=(self.chunk_frames, h, w),
                     dtype=f"uint{cfg.bits}",
                     compressors=codecs,
                 )
             }
-            for field in TIME_FIELDS:
+            for field, f_dtype in TIME_FIELD_DTYPES.items():
                 arrays[field] = group.create_array(
-                    field, shape=(initial,), chunks=(time_chunk,), dtype="int64", fill_value=-1
+                    field,
+                    shape=(initial,),
+                    chunks=(self.time_chunk,),
+                    dtype=f_dtype,
+                    fill_value=-1,
+                    compressors=codecs,
                 )
             self.arrays[name] = arrays
 
     def append(self, name: str, frames: list) -> None:
+        if not frames:
+            return
         start = self.counts[name]
         end = start + len(frames)
         arrays = self.arrays[name]
         capacity, h, w = arrays["frames"].shape
         if end > capacity:
-            grown = max(end, capacity * 2)
+            grown = max(end, capacity * 2, ((end + self.shard_frames - 1) // self.shard_frames) * self.shard_frames)
             arrays["frames"].resize((grown, h, w))
             for field in TIME_FIELDS:
                 arrays[field].resize((grown,))
         arrays["frames"][start:end] = np.stack([f.pixels for f in frames])
-        for field in TIME_FIELDS:
-            arrays[field][start:end] = np.asarray([getattr(f, field) for f in frames], dtype="int64")
+        for field, f_dtype in TIME_FIELD_DTYPES.items():
+            arrays[field][start:end] = np.asarray([getattr(f, field) for f in frames], dtype=f_dtype)
         self.groups[name].attrs["committed"] = end
         self.counts[name] = end
 
@@ -352,6 +166,16 @@ class SessionWriter:
         dropped=None,
         events=None,
     ) -> None:
+        for name, arrays in self.arrays.items():
+            end = self.counts[name]
+            _, h, w = arrays["frames"].shape
+            if arrays["frames"].shape[0] != end:
+                arrays["frames"].resize((end, h, w))
+            for field in TIME_FIELDS:
+                if arrays[field].shape[0] != end:
+                    arrays[field].resize((end,))
+            self.groups[name].attrs["committed"] = end
+
         attrs = dict(
             state=state,
             reason=reason,
@@ -375,11 +199,7 @@ class SessionWriter:
 class SessionReader:
     def __init__(self, path: str | Path):
         self.path = Path(path)
-        zarr = _probe_zarr()
-        if zarr is not None:
-            self.root = zarr.open_group(str(path), mode="r")
-        else:
-            self.root = _NativeV3Group(self.path)
+        self.root = zarr.open_group(str(path), mode="r")
         if self.root.attrs.get("schema_version") != SCHEMA_VERSION:
             raise ValueError("Unsupported session schema version")
         self.cameras = self.root["cameras"]
@@ -409,7 +229,7 @@ class Inspector:
     def __init__(self, path: str | Path, *, reader_factory=SessionReader):
         self.session = reader_factory(path)
         attrs = self.session.root.attrs
-        self.sync_mode = str(attrs.get("sync_mode", "pico"))
+        self.sync_mode = str(attrs.get("sync_mode", "daisy_chain"))
         self.period_ns = max(1_000_000, int(attrs.get("period_us", 33_333)) * 1000)
         self.schedule = list(attrs.get("trigger_schedule") or [])
         self.variable_rate = len({int(s["period_us"]) for s in self.schedule}) > 1

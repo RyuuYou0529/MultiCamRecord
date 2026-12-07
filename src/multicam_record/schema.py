@@ -8,7 +8,16 @@ MAX_FPS = 35
 DEFAULT_FPS = 30
 DEFAULT_MANUAL_EXPOSURE_MS = 10.0
 DEFAULT_BINNING = (2, 2, "sum")
-TIME_FIELDS = ("hardware_time_ns", "host_monotonic_ns", "camera_frame_id", "trigger_id")
+DEFAULT_SHARD_FRAMES = 128
+DEFAULT_CHUNK_FRAMES = 4
+DEFAULT_TIME_CHUNK = 65536
+TIME_FIELD_DTYPES = {
+    "hardware_time_ns": "int64",
+    "host_monotonic_ns": "int64",
+    "camera_frame_id": "int32",
+    "trigger_id": "int32",
+}
+TIME_FIELDS = tuple(TIME_FIELD_DTYPES.keys())
 
 SYNC_MODES = (
     ("daisy_chain", "Daisy Chain"),
