@@ -30,6 +30,7 @@ from ..schema import (
     auto_exposure_budget_ms,
     centered_roi,
     clamp_fps,
+    clamp_gamma,
     clean_view_name,
     ensure_unique_view_names,
     short_model_name,
@@ -965,7 +966,7 @@ class RecorderWindow(W.QMainWindow):
                 self.cb_roi_preset.setCurrentIndex(p_idx)
 
             self.cb_bits.setCurrentIndex(self.cb_bits.findData(cfg.bits))
-            self.level_controls.set_values(cfg.black, cfg.white)
+            self.level_controls.set_values(cfg.black, cfg.white, cfg.gamma)
             self.sp_gpio_slot.setValue(cfg.gpio_slot)
             self._update_camera_banner(cfg)
         finally:
@@ -1023,10 +1024,15 @@ class RecorderWindow(W.QMainWindow):
         self._persist()
         self._update_summaries()
 
-    def _on_levels_changed(self, black: int, white: int) -> None:
+    def _on_levels_changed(self, black: int, white: int, gamma: float) -> None:
         if self._sync_ui_guard or self.current_cfg is None:
             return
-        updated = replace(self.current_cfg, black=int(black), white=int(white))
+        updated = replace(
+            self.current_cfg,
+            black=int(black),
+            white=int(white),
+            gamma=clamp_gamma(gamma),
+        )
         self._update_cfg_in_memory(updated)
         self._persist()
 
@@ -1078,8 +1084,8 @@ class RecorderWindow(W.QMainWindow):
             self.statusBar().showMessage("Start Live preview before running Auto Levels", 4000)
             return
         stats = sample_histogram(frame)
-        self.level_controls.set_values(stats["auto_black"], stats["auto_white"])
-        self._on_levels_changed(stats["auto_black"], stats["auto_white"])
+        self.level_controls.set_values(stats["auto_black"], stats["auto_white"], cfg.gamma)
+        self._on_levels_changed(stats["auto_black"], stats["auto_white"], cfg.gamma)
 
     def open_advanced_dialog(self) -> None:
         if self.is_recording or self.busy_task or self.current_cfg is None:
@@ -1131,6 +1137,7 @@ class RecorderWindow(W.QMainWindow):
                 bits=src.bits,
                 black=src.black,
                 white=src.white,
+                gamma=src.gamma,
                 auto_exposure=src.auto_exposure,
                 exposure_ms=src.exposure_ms,
                 delay_ms=src.delay_ms,
@@ -1458,7 +1465,7 @@ class RecorderWindow(W.QMainWindow):
             pixels = eng.latest.get(c.view_name)
             if pixels is None:
                 continue
-            img8 = np.ascontiguousarray(display_gray8(pixels, c.black, c.white))
+            img8 = np.ascontiguousarray(display_gray8(pixels, c.black, c.white, c.gamma))
             h, w = img8.shape
             qimg = G.QImage(img8.data, w, h, img8.strides[0], G.QImage.Format.Format_Grayscale8)
             fname = f"cam{idx}_{stamp}.jpg"
@@ -1895,6 +1902,7 @@ class RecorderWindow(W.QMainWindow):
                 meta=meta,
                 black=c.black,
                 white=c.white,
+                gamma=c.gamma,
                 empty_text=empty,
                 badge=tile_badge,
             )

@@ -6,6 +6,9 @@ SCHEMA_VERSION = 1
 MIN_FPS = 1
 MAX_FPS = 35
 DEFAULT_FPS = 30
+MIN_GAMMA = 0.10
+MAX_GAMMA = 4.00
+DEFAULT_GAMMA = 1.00
 DEFAULT_MANUAL_EXPOSURE_MS = 10.0
 DEFAULT_BINNING = (2, 2, "sum")
 DEFAULT_SHARD_FRAMES = 128
@@ -66,6 +69,10 @@ def ensure_unique_view_names(configs: list["CameraConfig"]) -> list["CameraConfi
 
 def clamp_fps(fps: int | float) -> int:
     return max(MIN_FPS, min(MAX_FPS, int(round(fps))))
+
+
+def clamp_gamma(gamma: int | float) -> float:
+    return round(max(MIN_GAMMA, min(MAX_GAMMA, float(gamma))), 2)
 
 
 def auto_exposure_budget_ms(fps: int) -> float:
@@ -189,6 +196,7 @@ class CameraConfig:
     bits: int = 16
     black: int = 0
     white: int = 65535
+    gamma: float = DEFAULT_GAMMA
     # Advanced parameters (Timing & Sensor)
     auto_exposure: bool = True
     exposure_ms: float = DEFAULT_MANUAL_EXPOSURE_MS

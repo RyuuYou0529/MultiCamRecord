@@ -102,7 +102,7 @@ class AcquisitionEngine:
                 raise ValueError("RAM buffer must fit at least one frame per active camera")
         for h in self.handles:
             if h.config.bits == 8:
-                mono8_lut(h.config.black, h.config.white)
+                mono8_lut(h.config.black, h.config.white, h.config.gamma)
 
         self._pico_factory = pico_factory
         self._writer_factory = writer_factory
@@ -492,6 +492,14 @@ class AcquisitionEngine:
                         buffer_peak_mib=round(self.buffer.peak / 2**20, 2),
                         error=self.error,
                     )
+                    for h in self.handles:
+                        writer.groups[h.config.view_name].attrs.update(
+                            {
+                                "black": int(h.config.black),
+                                "white": int(h.config.white),
+                                "gamma": float(h.config.gamma),
+                            }
+                        )
                     writer.root.attrs["buffer_peak_bytes"] = self.buffer.peak
                     writer.finish(
                         self.state.lower(),

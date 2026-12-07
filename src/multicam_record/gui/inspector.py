@@ -117,19 +117,19 @@ class InspectorWindow(W.QMainWindow):
         name = self.focused_view
         grp = self.data.session.cameras[name]
         is_16bit = int(grp.attrs.get("bits", 16)) == 16
-        b, w = self.data.levels.get(name, (0, 65535))
+        b, w, g = self.data.levels.get(name, (0, 65535, 1.0))
         self._level_guard = True
         try:
             self.lbl_level_cam.setText(f"{name} · {'Mono16' if is_16bit else 'Mono8'}")
-            self.level_controls.set_values(b, w)
+            self.level_controls.set_values(b, w, g)
             self._set_levels_enabled(is_16bit)
         finally:
             self._level_guard = False
 
-    def _on_levels_changed(self, black: int, white: int) -> None:
+    def _on_levels_changed(self, black: int, white: int, gamma: float) -> None:
         if self._level_guard or not self.data or not self.focused_view:
             return
-        self.data.levels[self.focused_view] = (int(black), int(white))
+        self.data.levels[self.focused_view] = (int(black), int(white), float(gamma))
         self.render()
 
     def _auto_levels_current(self) -> None:
@@ -139,8 +139,9 @@ class InspectorWindow(W.QMainWindow):
         if frame is None:
             return
         stats = sample_histogram(frame)
-        self.level_controls.set_values(stats["auto_black"], stats["auto_white"])
-        self._on_levels_changed(stats["auto_black"], stats["auto_white"])
+        _, _, g = self.data.levels.get(self.focused_view, (0, 65535, 1.0))
+        self.level_controls.set_values(stats["auto_black"], stats["auto_white"], g)
+        self._on_levels_changed(stats["auto_black"], stats["auto_white"], g)
 
     def _on_hist_toggled(self, checked: bool) -> None:
         self.gallery.set_show_histogram(checked)
@@ -248,7 +249,7 @@ class InspectorWindow(W.QMainWindow):
             for name in names:
                 idx = self.data.index_at(name, tick)
                 frame = None if idx is None else self.data.session.frame(name, idx)
-                black, white = self.data.levels.get(name, (0, 65535))
+                black, white, gamma = self.data.levels.get(name, (0, 65535, 1.0))
                 drop_n = dropped.get(name, 0)
                 meta = f"{self.data.session.count(name)} frames" + (f" · drop {drop_n}" if drop_n else "")
                 self.gallery.update_tile(
@@ -258,6 +259,7 @@ class InspectorWindow(W.QMainWindow):
                     meta=meta,
                     black=black,
                     white=white,
+                    gamma=gamma,
                     empty_text="Missing frame",
                 )
                 if idx is not None:

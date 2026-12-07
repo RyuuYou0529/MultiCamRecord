@@ -8,21 +8,33 @@ def gray8(image: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(image, dtype=np.uint8)
 
 
-@lru_cache(maxsize=32)
-def mono8_lut(black: int, white: int) -> np.ndarray:
-    black = max(0, min(65534, int(black)))
-    white = max(black + 1, min(65535, int(white)))
-    if (black, white) == (0, 65535):
+@lru_cache(maxsize=64)
+def _mono8_lut_cached(black: int, white: int, gamma_milli: int) -> np.ndarray:
+    if (black, white, gamma_milli) == (0, 65535, 1000):
         return (np.arange(65536, dtype=np.uint16) >> 8).astype(np.uint8)
-    scaled = np.clip((np.arange(65536, dtype=np.float32) - black) / (white - black), 0.0, 1.0)
-    return np.rint(scaled * 255.0).astype(np.uint8)
+    norm = np.clip((np.arange(65536, dtype=np.float32) - black) / (white - black), 0.0, 1.0)
+    if gamma_milli != 1000:
+        norm = np.power(norm, gamma_milli / 1000.0)
+    return np.rint(norm * 255.0).astype(np.uint8)
 
 
-def display_gray8(image: np.ndarray, black: int = 0, white: int = 65535) -> np.ndarray:
-    """Map either Mono16 or Mono8 pixels to display uint8 using the window [black, white]."""
+def mono8_lut(black: int, white: int, gamma: float = 1.0) -> np.ndarray:
+    b = max(0, min(65534, int(black)))
+    w = max(b + 1, min(65535, int(white)))
+    g_milli = max(100, min(4000, int(round(float(gamma) * 1000.0))))
+    return _mono8_lut_cached(b, w, g_milli)
+
+
+def display_gray8(
+    image: np.ndarray,
+    black: int = 0,
+    white: int = 65535,
+    gamma: float = 1.0,
+) -> np.ndarray:
+    """Map either Mono16 or Mono8 pixels to display uint8 using [black, white] and gamma."""
     if image.dtype == np.uint8:
         return np.ascontiguousarray(image, dtype=np.uint8)
-    return mono8_lut(black, white)[image]
+    return mono8_lut(black, white, gamma)[image]
 
 
 def process_frame(image: np.ndarray, cfg, frame_hook=None) -> np.ndarray:
@@ -32,7 +44,7 @@ def process_frame(image: np.ndarray, cfg, frame_hook=None) -> np.ndarray:
     if cfg.bits == 16:
         return image
     if cfg.bits == 8:
-        return mono8_lut(cfg.black, cfg.white)[image]
+        return mono8_lut(cfg.black, cfg.white, getattr(cfg, "gamma", 1.0))[image]
     raise ValueError("Bit depth must be 8 or 16")
 
 

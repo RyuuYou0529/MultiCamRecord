@@ -4,6 +4,7 @@ from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 import numpy as np
 
 from ..processing import display_gray8, sample_histogram
+from ..schema import DEFAULT_GAMMA, MAX_GAMMA, MIN_GAMMA, clamp_gamma
 
 
 def button(text: str, callback, *, object_name: str = "") -> W.QPushButton:
@@ -126,42 +127,57 @@ def style(app: W.QApplication) -> None:
 
 class LevelControls(W.QWidget):
     """
-    Dual Black / White level controls with [SpinBox + Horizontal Slider].
+    Black / White / Gamma controls with [SpinBox + Horizontal Slider].
     Validates typed input only on commit (Enter / focus loss) so mid-typing never clamps.
     """
 
-    levels_changed = C.Signal(int, int)
+    levels_changed = C.Signal(int, int, float)
 
     def __init__(self, *, compact: bool = False):
         super().__init__()
         self._guard = False
+        sp_w = 76 if compact else 86
+        sl_min_w = 72 if compact else 100
 
         self.sp_black = spin(0, 65535, 0)
         self.sp_black.setKeyboardTracking(False)
-        self.sp_black.setFixedWidth(86)
+        self.sp_black.setFixedWidth(sp_w)
         self.sl_black = W.QSlider(C.Qt.Orientation.Horizontal)
         self.sl_black.setRange(0, 65534)
-        self.sl_black.setMinimumWidth(100)
+        self.sl_black.setMinimumWidth(sl_min_w)
 
         self.sp_white = spin(0, 65535, 65535)
         self.sp_white.setKeyboardTracking(False)
-        self.sp_white.setFixedWidth(86)
+        self.sp_white.setFixedWidth(sp_w)
         self.sl_white = W.QSlider(C.Qt.Orientation.Horizontal)
         self.sl_white.setRange(1, 65535)
         self.sl_white.setValue(65535)
-        self.sl_white.setMinimumWidth(100)
+        self.sl_white.setMinimumWidth(sl_min_w)
+
+        self.sp_gamma = spin(MIN_GAMMA, MAX_GAMMA, DEFAULT_GAMMA, 2)
+        self.sp_gamma.setSingleStep(0.05)
+        self.sp_gamma.setKeyboardTracking(False)
+        self.sp_gamma.setFixedWidth(sp_w)
+        self.sl_gamma = W.QSlider(C.Qt.Orientation.Horizontal)
+        self.sl_gamma.setRange(int(round(MIN_GAMMA * 100)), int(round(MAX_GAMMA * 100)))
+        self.sl_gamma.setValue(int(round(DEFAULT_GAMMA * 100)))
+        self.sl_gamma.setMinimumWidth(sl_min_w)
 
         if compact:
             row = W.QHBoxLayout(self)
             row.setContentsMargins(0, 0, 0, 0)
-            row.setSpacing(6)
+            row.setSpacing(5)
             row.addWidget(W.QLabel("Black"))
             row.addWidget(self.sp_black)
             row.addWidget(self.sl_black, 1)
-            row.addSpacing(6)
+            row.addSpacing(4)
             row.addWidget(W.QLabel("White"))
             row.addWidget(self.sp_white)
             row.addWidget(self.sl_white, 1)
+            row.addSpacing(4)
+            row.addWidget(W.QLabel("Gamma"))
+            row.addWidget(self.sp_gamma)
+            row.addWidget(self.sl_gamma, 1)
         else:
             grid = W.QGridLayout(self)
             grid.setContentsMargins(0, 0, 0, 0)
@@ -173,45 +189,65 @@ class LevelControls(W.QWidget):
             grid.addWidget(W.QLabel("White"), 1, 0)
             grid.addWidget(self.sp_white, 1, 1)
             grid.addWidget(self.sl_white, 1, 2)
+            grid.addWidget(W.QLabel("Gamma"), 2, 0)
+            grid.addWidget(self.sp_gamma, 2, 1)
+            grid.addWidget(self.sl_gamma, 2, 2)
             grid.setColumnStretch(2, 1)
 
         self.sp_black.valueChanged.connect(lambda v: self._apply_edit("black", v))
         self.sl_black.valueChanged.connect(lambda v: self._apply_edit("black", v))
         self.sp_white.valueChanged.connect(lambda v: self._apply_edit("white", v))
         self.sl_white.valueChanged.connect(lambda v: self._apply_edit("white", v))
+        self.sp_gamma.valueChanged.connect(lambda v: self._apply_edit("gamma_sp", v))
+        self.sl_gamma.valueChanged.connect(lambda v: self._apply_edit("gamma_sl", v))
 
-    def values(self) -> tuple[int, int]:
+    def values(self) -> tuple[int, int, float]:
         self.sp_black.interpretText()
         self.sp_white.interpretText()
-        return int(self.sp_black.value()), int(self.sp_white.value())
+        self.sp_gamma.interpretText()
+        return (
+            int(self.sp_black.value()),
+            int(self.sp_white.value()),
+            clamp_gamma(self.sp_gamma.value()),
+        )
 
-    def set_values(self, black: int, white: int) -> None:
+    def set_values(self, black: int, white: int, gamma: float | None = None) -> None:
         b = max(0, min(65534, int(black)))
         w = max(b + 1, min(65535, int(white)))
+        g = clamp_gamma(self.sp_gamma.value() if gamma is None else gamma)
         self._guard = True
         try:
             self.sp_black.setValue(b)
             self.sl_black.setValue(b)
             self.sp_white.setValue(w)
             self.sl_white.setValue(w)
+            self.sp_gamma.setValue(g)
+            self.sl_gamma.setValue(int(round(g * 100)))
         finally:
             self._guard = False
 
-    def _apply_edit(self, source: str, val: int) -> None:
+    def _apply_edit(self, source: str, val: float) -> None:
         if self._guard:
             return
         b = int(self.sp_black.value() if source != "black" else val)
         w = int(self.sp_white.value() if source != "white" else val)
+        if source == "gamma_sp":
+            g = clamp_gamma(val)
+        elif source == "gamma_sl":
+            g = clamp_gamma(val / 100.0)
+        else:
+            g = clamp_gamma(self.sp_gamma.value())
+
         if source == "black":
             b = max(0, min(65534, b))
             if b >= w:
                 w = min(65535, b + 1)
-        else:
+        elif source == "white":
             w = max(1, min(65535, w))
             if w <= b:
                 b = max(0, w - 1)
-        self.set_values(b, w)
-        self.levels_changed.emit(b, w)
+        self.set_values(b, w, g)
+        self.levels_changed.emit(b, w, g)
 
 
 class VideoCanvas(W.QWidget):
@@ -233,6 +269,7 @@ class VideoCanvas(W.QWidget):
         self._next_hist_t = 0.0
         self._black = 0
         self._white = 65535
+        self._gamma = DEFAULT_GAMMA
         self._badge = ""
 
     def set_show_histogram(self, show: bool) -> None:
@@ -246,11 +283,13 @@ class VideoCanvas(W.QWidget):
         *,
         black: int = 0,
         white: int = 65535,
+        gamma: float = DEFAULT_GAMMA,
         empty_text: str = "Idle",
         badge: str = "",
     ) -> None:
         self._black = int(black)
         self._white = int(white)
+        self._gamma = clamp_gamma(gamma)
         badge_changed = self._badge != badge
         self._badge = badge
         if pixels is None:
@@ -263,7 +302,7 @@ class VideoCanvas(W.QWidget):
                 self.update()
             return
 
-        token = (id(pixels), self._black, self._white, self.width(), self.height())
+        token = (id(pixels), self._black, self._white, self._gamma, self.width(), self.height())
         if token == self._frame_token:
             if badge_changed or self._badge == "REC":
                 self.update()
@@ -278,7 +317,7 @@ class VideoCanvas(W.QWidget):
             ),
         )
         sub = pixels[::step, ::step]
-        img8 = np.ascontiguousarray(display_gray8(sub, self._black, self._white))
+        img8 = np.ascontiguousarray(display_gray8(sub, self._black, self._white, self._gamma))
         self._backing = img8
         h, w = img8.shape
         self._qimage = G.QImage(img8.data, w, h, img8.strides[0], G.QImage.Format.Format_Grayscale8)
@@ -388,19 +427,37 @@ class VideoCanvas(W.QWidget):
         if domain == 65535:
             bx_pos = plot.left() + round((self._black / 65535.0) * (plot.width() - 1))
             wx_pos = plot.left() + round((self._white / 65535.0) * (plot.width() - 1))
-            painter.setPen(G.QColor(255, 196, 86, 210))
+            painter.setPen(G.QColor(255, 196, 86, 150))
             painter.drawLine(bx_pos, plot.top(), bx_pos, plot.bottom())
             painter.drawLine(wx_pos, plot.top(), wx_pos, plot.bottom())
+
+            # Draw tone-mapping transfer curve (linear when gamma == 1.0, curved otherwise)
+            curve = G.QPainterPath()
+            span_x = max(1, wx_pos - bx_pos)
+            for k in range(17):
+                t = k / 16.0
+                px_x = bx_pos + t * span_x
+                py_y = plot.bottom() - (t ** self._gamma) * plot.height()
+                if k == 0:
+                    curve.moveTo(px_x, py_y)
+                else:
+                    curve.lineTo(px_x, py_y)
+            curve_pen = G.QPen(G.QColor(255, 210, 96, 235))
+            curve_pen.setWidthF(1.3)
+            painter.setPen(curve_pen)
+            painter.setBrush(C.Qt.BrushStyle.NoBrush)
+            painter.drawPath(curve)
 
         painter.setPen(G.QColor(225, 230, 238, 225))
         font = painter.font()
         font.setPixelSize(10)
         painter.setFont(font)
         label_rect = C.QRect(box.left() + 6, box.bottom() - 13, box.width() - 12, 12)
+        g_tag = f" · γ{self._gamma:.2f}" if abs(self._gamma - 1.0) >= 0.01 else ""
         painter.drawText(
             label_rect,
             C.Qt.AlignmentFlag.AlignLeft | C.Qt.AlignmentFlag.AlignVCenter,
-            f"{self._hist['min_val']}–{self._hist['max_val']}",
+            f"{self._hist['min_val']}–{self._hist['max_val']}{g_tag}",
         )
 
 
@@ -526,6 +583,7 @@ class AdaptiveGallery(W.QFrame):
         meta: str = "",
         black: int = 0,
         white: int = 65535,
+        gamma: float = DEFAULT_GAMMA,
         empty_text: str = "Idle",
         badge: str = "",
     ) -> None:
@@ -537,5 +595,5 @@ class AdaptiveGallery(W.QFrame):
         if tile.meta.text() != meta:
             tile.meta.setText(meta)
         tile.canvas.set_frame(
-            pixels, black=black, white=white, empty_text=empty_text, badge=badge
+            pixels, black=black, white=white, gamma=gamma, empty_text=empty_text, badge=badge
         )

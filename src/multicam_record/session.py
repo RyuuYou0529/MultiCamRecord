@@ -242,7 +242,11 @@ class Inspector:
             self.hw_times[name] = self.session.column(name, "hardware_time_ns")
             self.triggers[name] = self.session.column(name, "trigger_id")
             self.shapes[name] = grp["frames"].shape[1:]
-            self.levels[name] = (int(grp.attrs.get("black", 0)), int(grp.attrs.get("white", 65535)))
+            self.levels[name] = (
+                int(grp.attrs.get("black", 0)),
+                int(grp.attrs.get("white", 65535)),
+                float(grp.attrs.get("gamma", 1.0)),
+            )
             cam_fps = float(grp.attrs.get("target_fps") or attrs.get("target_fps") or 30.0)
             self.cam_period_ns[name] = round(1e9 / max(0.1, cam_fps))
 
@@ -320,8 +324,8 @@ class Inspector:
         raw = self.image(name, tick)
         if raw is None:
             return None
-        black, white = self.levels.get(name, (0, 65535))
-        return display_gray8(raw, black, white)
+        black, white, gamma = self.levels.get(name, (0, 65535, 1.0))
+        return display_gray8(raw, black, white, gamma)
 
     def export(self, path: str | Path, names: list[str], first: int, last: int) -> None:
         import av

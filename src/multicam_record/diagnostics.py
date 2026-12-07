@@ -356,6 +356,7 @@ class DiagManager:
                     "bits": ca.get("bits"),
                     "black": ca.get("black"),
                     "white": ca.get("white"),
+                    "gamma": ca.get("gamma", 1.0),
                     "effective_exposure_ms": ca.get("effective_exposure_ms"),
                     "estimated_fps": ca.get("estimated_fps"),
                     "committed": n,
