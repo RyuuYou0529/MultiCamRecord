@@ -1,0 +1,44 @@
+# Bytecode & Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Packaging & build artifacts
+build/
+dist/
+*.egg-info/
+*.egg
+*.whl
+
+# Environments
+.venv/
+venv/
+env/
+
+# Firmware build outputs
+firmware/**/build/
+*.uf2
+*.elf
+*.hex
+*.dis
+*.map
+
+# Local acquisition data, profiles & diagnostics
+recordings/
+snapshots/
+logs/
+*.zarr/
+*.mp4
+diag_*.zip
+*rig*.toml
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

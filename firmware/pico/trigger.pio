@@ -1,0 +1,44 @@
+.program trigger
+    pull block
+    mov isr, osr
+    pull block
+    mov y, osr
+    pull block
+.wrap_target
+gate:
+    jmp !y finish
+    mov x, status
+    jmp !x update_cmd
+public pulse:
+    set pins, 31
+    mov x, isr
+high:
+    jmp x-- high
+    set pins, 0
+public post_high:
+    jmp y-- report
+report:
+    mov x, isr
+    mov isr, y
+    push noblock
+    mov isr, x
+    jmp !y finish
+    mov x, osr
+public low:
+    jmp x-- low
+.wrap
+update_cmd:
+    pull block
+    mov x, osr
+    jmp !x stop_cmd
+    mov isr, x
+    pull block
+    jmp pulse
+stop_cmd:
+    pull block
+finish:
+    mov isr, y
+    push block
+    irq 0
+idle:
+    jmp idle

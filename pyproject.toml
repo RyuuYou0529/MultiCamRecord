@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "multicam-record"
+version = "2026.12.7"
+description = "Synchronized multi-camera acquisition recorder and session inspector"
+readme = "README.md"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "numpy",
+    "zarr>=3",
+    "PySide6",
+    "av",
+    "pyserial",
+    "pco; platform_system == 'Windows' or platform_system == 'Linux'",
+]
+
+[project.gui-scripts]
+multicam-recorder = "multicam_record.gui.recorder:main"
+multicam-inspector = "multicam_record.gui.inspector:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
