@@ -403,7 +403,8 @@ class PicoRunner:
 def detect_daisy_chain(handles) -> tuple[list[str], list[list[str]], str]:
     """
     Probe physical SMA #4 (Status Expos) -> SMA #1 (Exp Trig In) connections.
-    Returns (ordered_serials, subchains, message).
+    Supports linear daisy chains, 1-to-N star splitters, and hybrid trees.
+    Returns (ordered_serials, groups, message).
     """
     if not handles:
         return [], [], "No cameras online"
@@ -412,12 +413,20 @@ def detect_daisy_chain(handles) -> tuple[list[str], list[list[str]], str]:
         return [s], [[s]], f"Single camera online: {handles[0].config.view_name} ({s})"
 
     names = {h.serial: f"{h.config.view_name} ({h.serial})" for h in handles}
+    rank_in = {h.serial: idx for idx, h in enumerate(handles)}
     try:
         for h in handles:
             h.configure_for_chain_probe()
         time.sleep(0.065)
         counts = {h.serial: h.proc_count() for h in handles}
-        wait_s = max(0.035, max(h.config.effective_exposure_ms for h in handles) / 1000.0 + 0.020)
+        max_cycle_s = max(
+            max(
+                float(h.config.effective_exposure_ms) / 1000.0,
+                (1.0 / float(h.config.estimated_fps)) if (h.config.estimated_fps and h.config.estimated_fps > 0) else 0.045,
+            )
+            for h in handles
+        )
+        wait_s = max(0.065, max_cycle_s + 0.030)
         reach: dict[str, set[str]] = {}
 
         for h in handles:
@@ -438,44 +447,59 @@ def detect_daisy_chain(handles) -> tuple[list[str], list[list[str]], str]:
             except Exception:
                 pass
 
-    next_hop: dict[str, str] = {}
     has_parent: set[str] = set()
     for u, rset in reach.items():
-        others = [v for v in rset if v != u]
-        if others:
-            immediate = max(others, key=lambda v: len(reach.get(v, ())))
-            next_hop[u] = immediate
-            has_parent.add(immediate)
+        for v in rset:
+            if v != u:
+                has_parent.add(v)
 
-    heads = [h.serial for h in handles if h.serial not in has_parent]
-    heads.sort(key=lambda u: -len(reach.get(u, ())))
+    roots = [h.serial for h in handles if h.serial not in has_parent]
+    roots.sort(key=lambda u: (-len(reach.get(u, ())), rank_in[u]))
 
     visited: set[str] = set()
-    chains: list[list[str]] = []
-    for head in heads:
-        chain = []
-        cur = head
-        while cur and cur not in visited:
-            visited.add(cur)
-            chain.append(cur)
-            cur = next_hop.get(cur)
-        if chain:
-            chains.append(chain)
+    groups: list[list[str]] = []
+    for root in roots:
+        if root in visited:
+            continue
+        members = [ser for ser in reach.get(root, {root}) if ser not in visited]
+        # Order so every upstream sender precedes its downstream receivers while keeping stable tie-breaking
+        members.sort(key=lambda ser: (0 if ser == root else 1, -len(reach.get(ser, ())), rank_in[ser]))
+        if members:
+            visited.update(members)
+            groups.append(members)
 
     for h in handles:
         if h.serial not in visited:
-            chains.append([h.serial])
+            visited.add(h.serial)
+            groups.append([h.serial])
 
-    chains.sort(key=lambda c: -len(c))
-    ordered = [ser for c in chains for ser in c]
+    groups.sort(key=lambda g: (-len(g), rank_in[g[0]]))
+    ordered = [ser for g in groups for ser in g]
 
-    if len(chains) == 1:
-        arrow = " ──► ".join(names[s] for s in chains[0])
-        msg = f"Chain detected ({len(ordered)} cameras): {arrow}"
+    def _describe_group(group: list[str]) -> tuple[str, str]:
+        if len(group) == 1:
+            return "single", names[group[0]]
+        sizes = [len(reach.get(s, ())) for s in group]
+        if sizes == list(range(len(group), 0, -1)):
+            return "chain", " ──► ".join(names[s] for s in group)
+        if len(group) >= 3 and all(len(reach.get(s, ())) == 1 for s in group[1:]):
+            children = ", ".join(names[s] for s in group[1:])
+            return "star", f"{names[group[0]]} ──► [{children}]"
+        children = ", ".join(names[s] for s in group[1:])
+        return "tree", f"{names[group[0]]} ──► {{{children}}}"
+
+    if len(groups) == 1:
+        kind, desc = _describe_group(groups[0])
+        if kind == "star":
+            msg = f"Star broadcast detected ({len(ordered)} cameras): {desc}"
+        elif kind == "tree":
+            msg = f"Trigger tree detected ({len(ordered)} cameras): {desc}"
+        else:
+            msg = f"Chain detected ({len(ordered)} cameras): {desc}"
     else:
-        parts = [" ──► ".join(names[s] for s in c) for c in chains]
-        msg = f"Disconnected chain segments ({len(chains)}): {'  |  '.join(parts)}"
-    return ordered, chains, msg
+        parts = [_describe_group(g)[1] for g in groups]
+        msg = f"Disconnected segments ({len(groups)}): {'  |  '.join(parts)}"
+    return ordered, groups, msg
 
 
 # ---------------------------------------------------------------------------

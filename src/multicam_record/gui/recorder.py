@@ -285,6 +285,7 @@ class RecorderWindow(W.QMainWindow):
         self._disk_free_gib: float | None = None
         self._next_free_check = 0.0
         self._reported_engine: object | None = None
+        self._chain_topology_msg: str = ""
 
         self._build_ui()
         self.bg_finished.connect(self._on_bg_finished)
@@ -882,11 +883,26 @@ class RecorderWindow(W.QMainWindow):
         def worker():
             try:
                 found = self.pool.scan(self.profile)
+                chain_info = None
                 if found:
+                    if mode == "daisy_chain" and len(found) >= 2:
+                        try:
+                            handles = self.pool.get_handles(found)
+                            ordered, groups, msg = detect_daisy_chain(handles)
+                            rank = {ser: i for i, ser in enumerate(ordered, start=1)}
+                            found.sort(key=lambda c: rank.get(c.serial, 9999))
+                            for idx, cfg in enumerate(found, start=1):
+                                updated = replace(cfg, chain_order=idx)
+                                found[idx - 1] = updated
+                                if cfg.serial in self.pool.handles:
+                                    self.pool.handles[cfg.serial].config = updated
+                            chain_info = (ordered, groups, msg)
+                        except Exception as probe_exc:
+                            DIAG.warn("sync", f"Auto daisy-chain probe skipped on scan: {probe_exc}")
                     found = self.pool.apply_configs(found, sync_mode=mode, global_fps=fps)
-                self.bg_finished.emit("scan", found, "")
+                self.bg_finished.emit("scan", (found, chain_info), "")
             except Exception as exc:
-                self.bg_finished.emit("scan", [], str(exc))
+                self.bg_finished.emit("scan", ([], None), str(exc))
 
         Thread(target=worker, daemon=True).start()
 
@@ -963,7 +979,7 @@ class RecorderWindow(W.QMainWindow):
             self._apply_hardware_live_or_idle(self.active_configs(), "Aligning active camera exposure...")
 
     def _move_chain_item(self, delta: int) -> None:
-        if self.is_recording:
+        if self.is_recording or self.busy_task:
             return
         row = self.roster.currentRow()
         new_row = row + delta
@@ -974,8 +990,13 @@ class RecorderWindow(W.QMainWindow):
             self.configs[idx - 1] = replace(cfg, chain_order=idx)
             if cfg.serial in self.pool.handles:
                 self.pool.handles[cfg.serial].config = self.configs[idx - 1]
+        self._chain_topology_msg = ""
         self._rebuild_roster(self.configs[new_row].serial)
         self._persist()
+        if self.current_mode == "daisy_chain" and (row == 0 or new_row == 0):
+            active = self.active_configs()
+            if active:
+                self._apply_hardware_live_or_idle(active, "Updating Daisy Chain master...")
 
     # ------------------------------------------------------------------
     # Real-Time WYSIWYG Camera Parameter Updates
@@ -1201,7 +1222,7 @@ class RecorderWindow(W.QMainWindow):
         def worker():
             try:
                 if eng_to_stop is not None and eng_to_stop.thread is not None:
-                    eng_to_stop.thread.join(timeout=3.0)
+                    eng_to_stop.thread.join(timeout=8.0)
                     eng_to_stop.thread = None
                 applied = self.pool.apply_configs(targets, sync_mode=mode, global_fps=fps)
                 self.bg_finished.emit("apply", applied, "")
@@ -1245,7 +1266,9 @@ class RecorderWindow(W.QMainWindow):
         self._rebuild_roster(self.current_cfg.serial if self.current_cfg else None)
         self._persist()
         targets = self.active_configs()
-        if targets:
+        if self.current_mode == "daisy_chain" and len(self.configs) >= 2:
+            self.auto_detect_daisy_chain(interactive=False)
+        elif targets:
             self._apply_hardware_live_or_idle(targets, f"Switching to {self.mode_combo.currentText()}...")
 
     def _on_top_fps_changed(self, value: int) -> None:
@@ -1329,27 +1352,46 @@ class RecorderWindow(W.QMainWindow):
         self._rebuild_roster(serial)
         self._persist()
 
-    def auto_detect_daisy_chain(self) -> None:
+    def auto_detect_daisy_chain(self, _checked: bool = False, *, interactive: bool = True) -> None:
         if self.busy_task or self.is_recording or not self.configs:
             return
         was_live = bool(self.engine and self.engine.active and self.engine.preview)
         eng_to_stop = self.engine if was_live else None
         if eng_to_stop is not None:
             eng_to_stop.stop()
-        self._resume_live = was_live
-        handles = self.pool.get_handles(self.configs)
+        self._resume_live = self._resume_live or was_live
+        snapshot = list(self.configs)
+        handles = self.pool.get_handles(snapshot)
+        mode = self.current_mode
+        fps = clamp_fps(self.top_fps.value())
         self.busy_task = True
-        _set_text(self.status_line, "Probing SMA daisy chain...")
+        _set_text(
+            self.status_line,
+            "Probing SMA daisy chain..." if interactive else "Switching to Daisy Chain & probing SMA topology...",
+        )
 
         def worker():
             try:
                 if eng_to_stop is not None and eng_to_stop.thread is not None:
-                    eng_to_stop.thread.join(timeout=3.0)
+                    eng_to_stop.thread.join(timeout=8.0)
                     eng_to_stop.thread = None
-                ordered, chains, msg = detect_daisy_chain(handles)
-                self.bg_finished.emit("chain", (ordered, chains, msg), "")
+                ordered, groups, msg = detect_daisy_chain(handles)
+                rank = {ser: i for i, ser in enumerate(ordered, start=1)}
+                reordered = sorted(snapshot, key=lambda c: rank.get(c.serial, 9999))
+                for idx, cfg in enumerate(reordered, start=1):
+                    updated = replace(cfg, chain_order=idx)
+                    reordered[idx - 1] = updated
+                    if cfg.serial in self.pool.handles:
+                        self.pool.handles[cfg.serial].config = updated
+                active = [c for c in reordered if c.active]
+                applied = (
+                    self.pool.apply_configs(active, sync_mode=mode, global_fps=fps)
+                    if active
+                    else []
+                )
+                self.bg_finished.emit("chain", (ordered, groups, msg, applied, interactive), "")
             except Exception as exc:
-                self.bg_finished.emit("chain", None, str(exc))
+                self.bg_finished.emit("chain", interactive, str(exc))
 
         Thread(target=worker, daemon=True).start()
 
@@ -1731,7 +1773,9 @@ class RecorderWindow(W.QMainWindow):
     def _on_bg_finished(self, kind: str, payload: object, error: str) -> None:
         self.busy_task = False
         if kind == "scan":
-            self.configs = list(payload)
+            found_list, chain_info = payload if isinstance(payload, tuple) else (payload, None)
+            self.configs = list(found_list or [])
+            self._chain_topology_msg = chain_info[2] if chain_info is not None else ""
             self._rebuild_roster()
             self._persist()
             if error:
@@ -1743,7 +1787,12 @@ class RecorderWindow(W.QMainWindow):
                     f"{len(self.configs)} camera(s) online",
                     cameras=[f"{c.view_name}({short_model_name(c.model)}:{c.serial})" for c in self.configs],
                 )
-                _set_text(self.status_line, f"{len(self.configs)} camera(s) online")
+                if chain_info is not None:
+                    ordered, groups, msg = chain_info
+                    DIAG.info("sync", f"Daisy chain auto-detected on scan: {msg}", ordered=ordered, groups=len(groups))
+                    _set_text(self.status_line, f"{len(self.configs)} camera(s) online · {msg}")
+                else:
+                    _set_text(self.status_line, f"{len(self.configs)} camera(s) online")
             return
 
         if kind == "apply":
@@ -1768,24 +1817,35 @@ class RecorderWindow(W.QMainWindow):
                 _set_text(self.status_line, f"GP6 marker failed: {error}")
                 _set_text(self.lbl_pico_state, f"Error: {error}")
         elif kind == "chain":
-            if not error and payload is not None:
-                ordered, chains, msg = payload
+            if not error and isinstance(payload, tuple):
+                ordered, chains, msg, applied, interactive = payload
                 rank = {ser: i for i, ser in enumerate(ordered, start=1)}
+                applied_by_ser = {c.serial: c for c in (applied or [])}
                 self.configs.sort(key=lambda c: rank.get(c.serial, 9999))
                 for idx, c in enumerate(self.configs, start=1):
-                    self.configs[idx - 1] = replace(c, chain_order=idx)
+                    base = applied_by_ser.get(c.serial, c)
+                    updated = replace(base, chain_order=idx)
+                    self.configs[idx - 1] = updated
                     if c.serial in self.pool.handles:
-                        self.pool.handles[c.serial].config = self.configs[idx - 1]
+                        self.pool.handles[c.serial].config = updated
+                self._chain_topology_msg = msg
                 self._rebuild_roster(self.current_cfg.serial if self.current_cfg else None)
                 self._persist()
-                DIAG.info("sync", f"Daisy chain detected: {msg}", ordered=ordered)
+                DIAG.info(
+                    "sync",
+                    f"Daisy chain {'detected' if interactive else 'auto-detected'}: {msg}",
+                    ordered=ordered,
+                    groups=len(chains),
+                )
                 _set_text(self.status_line, msg)
-                if len(chains) > 1:
+                if interactive and len(chains) > 1:
                     W.QMessageBox.information(self, "Daisy Chain Topology", msg)
             else:
+                interactive = bool(payload) if isinstance(payload, bool) else True
                 DIAG.error("sync", f"Daisy chain probe failed: {error}")
                 _set_text(self.status_line, f"Chain probe failed: {error}")
-                W.QMessageBox.warning(self, "Chain Probe Failed", error)
+                if interactive:
+                    W.QMessageBox.warning(self, "Chain Probe Failed", error)
 
         if self._queued_apply is not None:
             queued_targets, queued_msg = self._queued_apply
@@ -1812,11 +1872,14 @@ class RecorderWindow(W.QMainWindow):
             _set_text(self.lbl_ind_summary, "No active cameras")
 
         if self.configs:
-            nodes = []
-            for idx, c in enumerate(self.configs, start=1):
-                state = "" if c.active else " [off]"
-                nodes.append(f"#{idx} {c.view_name}{state}")
-            _set_text(self.lbl_chain_map, "  ──►  ".join(nodes))
+            if self._chain_topology_msg:
+                _set_text(self.lbl_chain_map, self._chain_topology_msg)
+            else:
+                nodes = []
+                for idx, c in enumerate(self.configs, start=1):
+                    state = "" if c.active else " [off]"
+                    nodes.append(f"#{idx} {c.view_name}{state}")
+                _set_text(self.lbl_chain_map, "  ──►  ".join(nodes))
         else:
             _set_text(self.lbl_chain_map, "No cameras detected")
 

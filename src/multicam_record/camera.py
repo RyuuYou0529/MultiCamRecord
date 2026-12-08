@@ -57,6 +57,13 @@ def _read_shutter_mode(device) -> str:
 _SDK_CONFIG_LOCK = RLock()
 
 
+def _is_sdk_wrong_param(exc: Exception) -> bool:
+    code = getattr(exc, "error_code", None)
+    if code is not None and (int(code) & 0xFFFFFFFF) == 0xA00A3001:
+        return True
+    return "a00a3001" in str(exc).lower()
+
+
 def _encode_pco_time(
     value_s: float,
     *,
@@ -64,16 +71,24 @@ def _encode_pco_time(
     max_ms: int,
     step_ns: int,
     allow_ns: bool,
+    force_tb: str | None = None,
 ) -> tuple[int, str]:
     max_ns = max(min_ns, int(max_ms) * 1_000_000)
     target_ns = min(max(int(round(max(0.0, float(value_s)) * 1e9)), min_ns), max_ns)
-    if allow_ns and step_ns < 1000 and target_ns <= 4_000_000:
+
+    if force_tb == "ns" or (
+        force_tb is None and allow_ns and 0 < step_ns < 1000 and target_ns <= 4_000_000
+    ):
         return target_ns, "ns"
+
     min_us = (min_ns + 999) // 1000
     max_us = max(min_us, max_ns // 1000)
     target_us = min(max(int(round(target_ns / 1000.0)), min_us), max_us)
-    if target_us <= 4_000_000:
+    if force_tb == "us" or (
+        force_tb is None and step_ns < 1_000_000 and target_us <= 4_000_000
+    ):
         return target_us, "us"
+
     min_ms_val = (min_ns + 999_999) // 1_000_000
     max_ms_val = max(min_ms_val, int(max_ms))
     target_ms = min(max(int(round(target_ns / 1_000_000.0)), min_ms_val), max_ms_val)
@@ -90,7 +105,8 @@ def _set_delay_exposure_seconds(
 ) -> None:
     """
     Set hardware delay and/or exposure time via explicit timebases and arm the camera.
-    Avoids pco-python 2.6 float-truncation and 'ns' delay-timebase bugs (0xa00a3001).
+    Avoids pco-python 2.6 float-truncation and 'ns' delay-timebase bugs (0xa00a3001),
+    with automatic timebase fallback for models that reject mixed or sub-ms delay bases.
     """
     if delay_s is None and exposure_s is None:
         return
@@ -131,9 +147,11 @@ def _set_delay_exposure_seconds(
 
         de = sdk.get_delay_exposure_time()
         tb_scale = {"ns": 1e-9, "us": 1e-6, "ms": 1e-3}
-        cur_del_s = de["delay"] * tb_scale[de["delay timebase"]]
-        d_val, d_tb = _encode_pco_time(
-            cur_del_s if delay_s is None else delay_s,
+        eff_del_s = de["delay"] * tb_scale[de["delay timebase"]] if delay_s is None else float(delay_s)
+        eff_exp_s = de["exposure"] * tb_scale[de["exposure timebase"]] if exposure_s is None else float(exposure_s)
+
+        d_primary = _encode_pco_time(
+            eff_del_s,
             min_ns=min_del_ns,
             max_ms=max_del_ms,
             step_ns=step_del_ns,
@@ -142,22 +160,85 @@ def _set_delay_exposure_seconds(
         if exposure_s is None:
             e_val, e_tb = int(de["exposure"]), str(de["exposure timebase"])
             if e_tb == "ns" and step_exp_ns >= 1000:
-                e_val, e_tb = _encode_pco_time(
+                e_primary = _encode_pco_time(
                     e_val * 1e-9,
                     min_ns=min_exp_ns,
                     max_ms=max_exp_ms,
                     step_ns=step_exp_ns,
                     allow_ns=False,
                 )
+            else:
+                e_primary = (e_val, e_tb)
         else:
-            e_val, e_tb = _encode_pco_time(
-                exposure_s,
+            e_primary = _encode_pco_time(
+                eff_exp_s,
                 min_ns=min_exp_ns,
                 max_ms=max_exp_ms,
                 step_ns=step_exp_ns,
                 allow_ns=True,
             )
-        sdk.set_delay_exposure_time(d_val, d_tb, e_val, e_tb)
+
+        candidates: list[tuple[int, str, int, str]] = [(*d_primary, *e_primary)]
+
+        # Fallback 1: unify to microsecond timebase (avoids mixed us/ns rejection on some pco.edge models)
+        d_us = _encode_pco_time(
+            eff_del_s, min_ns=min_del_ns, max_ms=max_del_ms, step_ns=step_del_ns, allow_ns=False, force_tb="us"
+        )
+        e_us = _encode_pco_time(
+            eff_exp_s, min_ns=min_exp_ns, max_ms=max_exp_ms, step_ns=step_exp_ns, allow_ns=False, force_tb="us"
+        )
+        candidates.append((*d_us, *e_us))
+
+        # Fallback 2: millisecond delay + microsecond exposure (for ms-only delay timebase)
+        d_ms = _encode_pco_time(
+            eff_del_s, min_ns=min_del_ns, max_ms=max_del_ms, step_ns=step_del_ns, allow_ns=False, force_tb="ms"
+        )
+        candidates.append((*d_ms, *e_us))
+
+        # Fallback 3: both in milliseconds when exposure >= 1 ms
+        if eff_exp_s >= 1e-3:
+            e_ms = _encode_pco_time(
+                eff_exp_s, min_ns=min_exp_ns, max_ms=max_exp_ms, step_ns=step_exp_ns, allow_ns=False, force_tb="ms"
+            )
+            candidates.append((*d_ms, *e_ms))
+
+        tried: list[tuple[int, str, int, str]] = []
+        last_exc: Exception | None = None
+        for cand in candidates:
+            if cand in tried:
+                continue
+            tried.append(cand)
+            d_val, d_tb, e_val, e_tb = cand
+            try:
+                sdk.set_delay_exposure_time(d_val, d_tb, e_val, e_tb)
+                if len(tried) > 1:
+                    DIAG.debug(
+                        "camera",
+                        f"Timing fallback accepted on {getattr(device, 'camera_name', '?')} "
+                        f"({getattr(device, 'camera_serial', '?')}): delay={d_val}{d_tb}, exp={e_val}{e_tb}",
+                    )
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if not _is_sdk_wrong_param(exc):
+                    raise
+        if last_exc is not None:
+            DIAG.error(
+                "camera",
+                f"set_delay_exposure_time rejected on {getattr(device, 'camera_name', '?')} "
+                f"({getattr(device, 'camera_serial', '?')}): {last_exc}",
+                tried=[f"d={d}{dtb}/e={e}{etb}" for d, dtb, e, etb in tried],
+                limits={
+                    "min_del_ns": min_del_ns,
+                    "max_del_ms": max_del_ms,
+                    "step_del_ns": step_del_ns,
+                    "min_exp_ns": min_exp_ns,
+                    "max_exp_ms": max_exp_ms,
+                    "step_exp_ns": step_exp_ns,
+                },
+            )
+            raise last_exc
         if arm and hasattr(sdk, "arm_camera"):
             sdk.arm_camera()
     else:
@@ -583,12 +664,25 @@ class PcoCameraHandle:
                 # Pace internal-clock cameras (Independent or Daisy Chain FPGA Master) via exact hardware delay
                 if not external and coc_s > 0 and period_s > coc_s + 1e-6:
                     auto_del_s = min(max(period_s - coc_s, min_del_s), max_del_s)
-                    _set_delay_exposure_seconds(
-                        self.device,
-                        delay_s=auto_del_s,
-                        desc=desc,
-                        arm=True,
-                    )
+                    try:
+                        _set_delay_exposure_seconds(
+                            self.device,
+                            delay_s=auto_del_s,
+                            desc=desc,
+                            arm=True,
+                        )
+                    except Exception as exc:
+                        if not _is_sdk_wrong_param(exc):
+                            raise
+                        DIAG.warn(
+                            "camera",
+                            f"{target.view_name or self.serial} ({self.model}:{self.serial}) rejected pacing delay "
+                            f"{auto_del_s * 1000.0:.3f} ms; keeping delay=0",
+                            sync=sync_mode,
+                            fps=rate_hz,
+                            shutter=shutter_now,
+                            coc_ms=round(coc_s * 1000.0, 3),
+                        )
 
             self.config = replace(
                 target,
@@ -704,7 +798,8 @@ class PcoCameraHandle:
 
     def configure_for_chain_probe(self) -> None:
         with _SDK_CONFIG_LOCK, self._lock:
-            self._stop_if_needed()
+            _ensure_stopped(self.device)
+            self._streaming = False
             self._init_static_acquisition_flags()
             if self._trigger_cached != "external exposure start & software trigger":
                 self.device.configuration = {"trigger": "external exposure start & software trigger"}
@@ -931,13 +1026,27 @@ class CameraPool:
                 handle = self.handles.get(cfg.serial)
                 if handle is None:
                     raise RuntimeError(f"Camera {cfg.serial} disconnected; scan again")
-                return handle.apply_config(
-                    cfg,
-                    sync_mode=sync_mode,
-                    global_fps=global_fps,
-                    is_chain_head=(sync_mode == "daisy_chain" and cfg.serial == head_serial),
-                    shared_auto_exp_s=shared_s,
-                )
+                try:
+                    return handle.apply_config(
+                        cfg,
+                        sync_mode=sync_mode,
+                        global_fps=global_fps,
+                        is_chain_head=(sync_mode == "daisy_chain" and cfg.serial == head_serial),
+                        shared_auto_exp_s=shared_s,
+                    )
+                except Exception as exc:
+                    DIAG.error(
+                        "camera",
+                        f"apply_config failed on {cfg.view_name or cfg.serial} ({handle.model}:{cfg.serial}): {exc}",
+                        sync=sync_mode,
+                        fps=global_fps,
+                        head=(sync_mode == "daisy_chain" and cfg.serial == head_serial),
+                        roi=cfg.roi,
+                        binning=cfg.binning,
+                        pixel_rate=cfg.pixel_rate,
+                        shutter=cfg.shutter_mode,
+                    )
+                    raise
 
             results = {c.serial: _apply_one(c, shared_exp_s) for c in configs}
 

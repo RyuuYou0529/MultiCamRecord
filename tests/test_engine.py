@@ -190,8 +190,10 @@ class _MockCamera:
             if self.mode == "fifo":
                 self.fifo.append((arr, meta))
         if self.hwio4_on and self.downstream is not None:
-            if self.downstream.running and self.downstream.hwio1_on:
-                self.downstream.fire(depth + 1, hw_ns=hw_ns)
+            targets = self.downstream if isinstance(self.downstream, (list, tuple)) else [self.downstream]
+            for child in targets:
+                if child.running and child.hwio1_on:
+                    child.fire(depth + 1, hw_ns=hw_ns)
         return True
 
     def _auto_loop(self):
@@ -253,6 +255,30 @@ class EngineAndSyncTests(unittest.TestCase):
         ordered, chains, _ = detect_daisy_chain([h2, h1])
         self.assertEqual(ordered, ["1001", "1002"])
         self.assertEqual(len(chains), 1)
+
+        # 1-to-N star broadcast (4.2m LT SMA #4 -> 1-to-5 splitter -> three 5.5m SMA #1)
+        s_master = _MockCamera("61006017", "pco.edge 4.2m LT")
+        s_cam1 = _MockCamera("61000888", "pco.edge 5.5m USB")
+        s_cam2 = _MockCamera("61002364", "pco.edge 5.5m USB")
+        s_cam4 = _MockCamera("61007943", "pco.edge 5.5m USB")
+        s_master.downstream = [s_cam1, s_cam2, s_cam4]
+        star_handles = [PcoCameraHandle(d) for d in (s_cam1, s_master, s_cam2, s_cam4)]
+        for idx, h in enumerate(star_handles, start=1):
+            h.apply_initial_preset(fps=30)
+            h.config.view_name = f"v{idx}"
+        star_order, star_groups, star_msg = detect_daisy_chain(star_handles)
+        self.assertEqual(star_order[0], "61006017")
+        self.assertEqual(set(star_order[1:]), {"61000888", "61002364", "61007943"})
+        self.assertEqual(len(star_groups), 1)
+        self.assertIn("Star broadcast detected", star_msg)
+
+        # Disconnected camera in a star rig must be reported as a separate segment while keeping Master #1
+        s_master.downstream = [s_cam1, s_cam2]
+        disc_order, disc_groups, disc_msg = detect_daisy_chain(star_handles)
+        self.assertEqual(disc_order[0], "61006017")
+        self.assertEqual(len(disc_groups), 2)
+        self.assertEqual(disc_groups[1], ["61007943"])
+        self.assertIn("Disconnected segments", disc_msg)
 
         # Mixed 4.2m + 5.5m rig-wide Auto Exposure must unify both cameras to the exact same duration
         # and stay 100% idempotent across repeated apply_configs calls (including Master delay & float edge cases)
@@ -475,6 +501,38 @@ class EngineAndSyncTests(unittest.TestCase):
             finally:
                 DIAG.set_debug(False)
                 DIAG.close_file()
+
+    def test_timing_timebase_fallback_and_pacing_delay_tolerance(self):
+        # Case 1: SDK rejects mixed ("us", "ns") timebases with 0xa00a3001 -> must fall back to ("us", "us")
+        m_mix = _MockCamera("61000888", "pco.edge 5.5m USB")
+        orig_set = m_mix.sdk.set_delay_exposure_time
+
+        def _reject_mixed(delay, delay_tb, exposure, exposure_tb):
+            if delay_tb != exposure_tb:
+                raise ValueError("CameraException 0xa00a3001: mixed timebase rejected")
+            return orig_set(delay, delay_tb, exposure, exposure_tb)
+
+        m_mix.sdk.set_delay_exposure_time = _reject_mixed
+        h_mix = PcoCameraHandle(m_mix)
+        h_mix.apply_initial_preset(fps=30)
+        cfg_mix = h_mix.apply_config(h_mix.config, sync_mode="daisy_chain", global_fps=30, is_chain_head=True)
+        self.assertGreater(cfg_mix.effective_delay_ms, 0.5)
+        self.assertEqual(m_mix.sdk._delay[1], m_mix.sdk._expos[1])
+
+        # Case 2: SDK rejects any non-zero pacing delay with 0xa00a3001 -> must not crash scan/mode switch
+        m_nodel = _MockCamera("61002364", "pco.edge 5.5m USB")
+        orig_set2 = m_nodel.sdk.set_delay_exposure_time
+
+        def _reject_nonzero_delay(delay, delay_tb, exposure, exposure_tb):
+            if int(delay) > 0:
+                raise ValueError("CameraException 0xa00a3001: non-zero delay unsupported")
+            return orig_set2(delay, delay_tb, exposure, exposure_tb)
+
+        m_nodel.sdk.set_delay_exposure_time = _reject_nonzero_delay
+        h_nodel = PcoCameraHandle(m_nodel)
+        h_nodel.apply_initial_preset(fps=30)
+        cfg_nodel = h_nodel.apply_config(h_nodel.config, sync_mode="daisy_chain", global_fps=30, is_chain_head=True)
+        self.assertEqual(cfg_nodel.effective_delay_ms, 0.0)
 
 
 if __name__ == "__main__":
