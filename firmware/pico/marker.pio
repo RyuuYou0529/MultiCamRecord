@@ -1,0 +1,9 @@
+.program marker
+.wrap_target
+    pull block
+    mov x, osr [6]
+    set pins, 1
+hold:
+    jmp x-- hold
+    set pins, 0
+.wrap
