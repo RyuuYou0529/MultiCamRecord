@@ -57,7 +57,7 @@ class ConfigAndProcessingTests(unittest.TestCase):
             self.assertEqual([c.view_name for c in cams], ["cam", "cam_2"])
 
             prof = RigProfile(
-                sync=SyncSettings(mode="daisy_chain", fps=30),
+                sync=SyncSettings(mode="daisy_chain", fps=30, marker_enabled=True, marker_pulse_us=8000),
                 recording=RecordingSettings(
                     folder=str(ws),
                     snapshot_folder=str(workspace_snapshots_dir(ws)),
@@ -70,6 +70,8 @@ class ConfigAndProcessingTests(unittest.TestCase):
 
             reloaded = load_rig_profile(rig_file)
             self.assertEqual(reloaded.sync.mode, "daisy_chain")
+            self.assertTrue(reloaded.sync.marker_enabled)
+            self.assertEqual(reloaded.sync.marker_pulse_us, 8000)
             self.assertEqual(reloaded.recording.folder, str(ws))
             self.assertEqual(workspace_logs_dir(reloaded.recording.folder), ws / "logs")
             self.assertTrue(reloaded.debug_mode)

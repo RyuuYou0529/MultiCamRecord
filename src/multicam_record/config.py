@@ -6,6 +6,9 @@ from .schema import (
     DEFAULT_BINNING,
     DEFAULT_FPS,
     DEFAULT_MANUAL_EXPOSURE_MS,
+    DEFAULT_MARKER_US,
+    MAX_MARKER_US,
+    MIN_MARKER_US,
     CameraConfig,
     RecordingSettings,
     SyncSettings,
@@ -136,6 +139,8 @@ def save_rig_profile(profile: RigProfile, path: str | Path = DEFAULT_RIG_PATH) -
         f"pico_port = {_toml_val(str(profile.sync.pico_port))}",
         f"pulse_us = {_toml_val(int(profile.sync.pulse_us))}",
         f"pico_channels = {_toml_val(list(profile.sync.pico_channels))}",
+        f"marker_enabled = {_toml_val(bool(profile.sync.marker_enabled))}",
+        f"marker_pulse_us = {_toml_val(int(profile.sync.marker_pulse_us))}",
         "",
         "[recording]",
         f"folder = {_toml_val(str(profile.recording.folder))}",
@@ -178,12 +183,16 @@ def load_rig_profile(path: str | Path | None = None) -> RigProfile:
     mode = str(s.get("mode", "daisy_chain"))
     if mode not in ("software", "daisy_chain", "pico", "independent"):
         mode = "daisy_chain"
+    raw_marker_us = int(s.get("marker_pulse_us", DEFAULT_MARKER_US))
+    marker_us = max(MIN_MARKER_US, min(MAX_MARKER_US, raw_marker_us))
     profile.sync = SyncSettings(
         mode=mode,
         fps=clamp_fps(s.get("fps", DEFAULT_FPS)),
         pico_port=str(s.get("pico_port", "")),
         pulse_us=int(s.get("pulse_us", 100)),
         pico_channels=[int(c) for c in s.get("pico_channels", [1])],
+        marker_enabled=bool(s.get("marker_enabled", True)),
+        marker_pulse_us=marker_us,
     )
 
     r = raw.get("recording", {})

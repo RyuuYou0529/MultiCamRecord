@@ -6,13 +6,28 @@ import time
 import serial
 
 from .diagnostics import DIAG
-from .schema import MAX_FPS, MIN_FPS, clamp_fps, compute_shared_auto_exposure_s
+from .schema import (
+    DEFAULT_MARKER_US,
+    MAX_FPS,
+    MAX_MARKER_US,
+    MIN_FPS,
+    MIN_MARKER_US,
+    clamp_fps,
+    compute_shared_auto_exposure_s,
+)
 
 MIN_HZ = MIN_FPS
 MAX_HZ = MAX_FPS
 MIN_PERIOD_US = 1_000
 MAX_PERIOD_US = 60_000_000
 MIN_PHASE_US = 20
+
+
+def validate_marker_pulse(marker_us: int) -> int:
+    val = int(marker_us)
+    if val != 0 and not (MIN_MARKER_US <= val <= MAX_MARKER_US):
+        raise ValueError(f"GP6 marker pulse width must be {MIN_MARKER_US}–{MAX_MARKER_US} µs")
+    return val
 
 
 def period_from_fps(fps: int | float) -> int:
@@ -146,28 +161,61 @@ def _force_trigger_with_retry(
 class Pico:
     def __init__(self, port: str, *, serial_factory=serial.Serial):
         self._lock = Lock()
+        self.port_name = str(port)
+        self.firmware = ""
+        self.supports_marker = False
+        self._last_status_state: str | None = None
+        self._next_status_debug_t = 0.0
+        t0 = time.perf_counter()
         self.port = serial_factory(port, 115200, timeout=2, write_timeout=2)
         try:
             self.port.reset_input_buffer()
-            if self.command("PING") != "MULTICAM5":
-                raise ValueError("Expected MultiCam GP1–GP5 firmware")
-        except Exception:
+            fw = self.command("PING")
+            if fw not in ("MULTICAM5", "MULTICAM6"):
+                raise ValueError(f"Unexpected Pico firmware '{fw}' (expected MULTICAM6/MULTICAM5)")
+            self.firmware = fw
+            self.supports_marker = fw == "MULTICAM6"
+            DIAG.info(
+                "pico",
+                f"Connected {self.port_name} ({self.firmware})",
+                port=self.port_name,
+                firmware=self.firmware,
+                marker_pin="GP6" if self.supports_marker else None,
+                connect_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
+        except Exception as exc:
+            DIAG.error("pico", f"Connect failed on {self.port_name}: {exc}")
             self.close()
             raise
 
-    def command(self, text: str) -> str:
+    def command(self, text: str, *, log_debug: bool = True) -> str:
         with self._lock:
+            t0 = time.perf_counter()
             self.port.write((text + "\n").encode("ascii"))
             reply = self.port.readline().decode("ascii", errors="replace").strip()
+            dt_ms = (time.perf_counter() - t0) * 1000.0
             if not reply.startswith("OK "):
                 verb = text.split()[0]
+                DIAG.error(
+                    "pico",
+                    f"Command failed: {text} -> {reply or 'no response'}",
+                    port=self.port_name,
+                    rtt_ms=round(dt_ms, 2),
+                )
                 raise RuntimeError(f"Pico {verb}: {reply or 'no response'}")
+            if log_debug:
+                DIAG.debug(
+                    "pico",
+                    f"TX '{text}' -> RX '{reply}' ({dt_ms:.2f} ms)",
+                    port=self.port_name,
+                )
             return reply[3:]
 
     def ensure_idle(self, timeout: float = 2.0) -> int:
         idle, count = self.status()
         if idle:
             return count
+        DIAG.debug("pico", f"Stopping active Pico on {self.port_name} (sent={count})")
         self.stop()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -175,21 +223,71 @@ class Pico:
             if idle:
                 return count
             time.sleep(0.02)
+        DIAG.error("pico", f"Pico on {self.port_name} did not return to idle within {timeout:.1f}s")
         raise TimeoutError("Pico did not return to idle")
 
-    def start(self, period: int, high: int, count: int, slots) -> None:
+    def start(self, period: int, high: int, count: int, slots, *, marker_us: int = 0) -> None:
         mask = validate_pico_trigger(period, high, slots)
+        marker_us = validate_marker_pulse(marker_us)
         if not 0 <= count < 0xFFFFFFFF:
             raise ValueError("Pulse count out of range")
-        self.command(f"START {period} {high} {count} {mask}")
+        if marker_us > 0 and not self.supports_marker:
+            DIAG.warning(
+                "pico",
+                f"{self.port_name} runs legacy {self.firmware}; flash MULTICAM6 .uf2 for GP6 start/end markers",
+                port=self.port_name,
+                firmware=self.firmware,
+            )
+            cmd = f"START {period} {high} {count} {mask}"
+        elif marker_us > 0:
+            cmd = f"START {period} {high} {count} {mask} {marker_us}"
+        else:
+            cmd = f"START {period} {high} {count} {mask}"
+        self.command(cmd)
+        self._last_status_state = "RUNNING"
+        self._next_status_debug_t = time.monotonic() + 1.0
 
     def update(self, period: int, high: int, slots) -> None:
         mask = validate_pico_trigger(period, high, slots)
         self.command(f"SET {period} {high} {mask}")
 
+    def pulse_marker(self, pulse_us: int = DEFAULT_MARKER_US) -> int:
+        pulse_us = validate_marker_pulse(pulse_us)
+        if pulse_us <= 0:
+            raise ValueError(f"GP6 marker pulse width must be {MIN_MARKER_US}–{MAX_MARKER_US} µs")
+        if not self.supports_marker:
+            raise RuntimeError(
+                f"Pico firmware is {self.firmware}; flash firmware/pico/build/multicam_trigger.uf2 (MULTICAM6) for GP6 marker"
+            )
+        reply = self.command(f"MARKER {pulse_us}")
+        parts = reply.split()
+        emitted = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else pulse_us
+        DIAG.info("pico", f"Test marker pulse sent on GP6 ({emitted} us)", port=self.port_name, pulse_us=emitted)
+        return emitted
+
+    def debug_info(self) -> dict:
+        if not self.supports_marker:
+            idle, count = self.status()
+            return {"state": "IDLE" if idle else "RUNNING", "sent": count, "firmware": self.firmware}
+        raw = self.command("DEBUG")
+        parsed: dict = {"firmware": self.firmware}
+        for tok in raw.split():
+            if "=" not in tok:
+                continue
+            k, v = tok.split("=", 1)
+            parsed[k] = int(v) if v.isdigit() else v
+        return parsed
+
     def status(self) -> tuple[bool, int]:
-        state, count = self.command("STATUS").split()
-        return state == "IDLE", int(count)
+        reply = self.command("STATUS", log_debug=False)
+        state, count_s = reply.split()
+        count = int(count_s)
+        now = time.monotonic()
+        if state != self._last_status_state or now >= self._next_status_debug_t:
+            self._last_status_state = state
+            self._next_status_debug_t = now + 1.0
+            DIAG.debug("pico", f"STATUS {state} sent={count}", port=self.port_name)
+        return state == "IDLE", count
 
     def stop(self) -> None:
         self.command("STOP")
@@ -197,6 +295,7 @@ class Pico:
     def close(self) -> None:
         with self._lock:
             self.port.close()
+            DIAG.debug("pico", f"Closed serial port {self.port_name}")
 
 
 class PicoRunner:
@@ -260,19 +359,29 @@ class PicoRunner:
                 pico.start(self.period, self.high, self.count, self.slots)
                 self._started = True
                 self.state = "Running"
+                DIAG.info(
+                    "pico",
+                    f"Bench pulse output started ({self.fps} Hz)",
+                    port=self.port_name,
+                    slots=[f"GP{s}" for s in self.slots],
+                    pulse_us=self.high,
+                )
             while not self.cancel.is_set():
                 idle, count = pico.status()
                 self.sent = count
                 if idle:
                     self.state = "Complete"
+                    DIAG.info("pico", f"Bench pulse output complete (sent={self.sent})", port=self.port_name)
                     return
                 self.cancel.wait(0.05)
             with self._lock:
                 self._stopping = True
             self.sent = pico.ensure_idle()
             self.state = "Stopped"
+            DIAG.info("pico", f"Bench pulse output stopped (sent={self.sent})", port=self.port_name)
         except Exception as exc:
             self.state, self.error = "Error", str(exc)
+            DIAG.error("pico", f"Bench pulse output error: {exc}", port=self.port_name)
         finally:
             with self._lock:
                 self._pico = None
@@ -744,11 +853,21 @@ class DaisyChainSyncController:
 
 
 class PicoSyncController:
-    """External Pico H PIO GPIO hardware synchronizer."""
+    """External Pico H PIO GPIO hardware synchronizer (GP1–GP5 cameras + GP6 EEG/EMG marker)."""
 
     mode = "pico"
 
-    def __init__(self, port: str, fps: int, pulse_us: int = 100, extra_channels=(), pico_factory=Pico):
+    def __init__(
+        self,
+        port: str,
+        fps: int,
+        pulse_us: int = 100,
+        extra_channels=(),
+        *,
+        marker_enabled: bool = True,
+        marker_pulse_us: int = DEFAULT_MARKER_US,
+        pico_factory=Pico,
+    ):
         if not port:
             raise ValueError("Select a Pico serial port in Sync")
         self.port_name = port
@@ -756,21 +875,63 @@ class PicoSyncController:
         self.period_us = period_from_fps(self.fps)
         self.pulse_us = int(pulse_us)
         self.extra_channels = [int(c) for c in extra_channels if int(c) in range(1, 6)]
+        self.marker_enabled = bool(marker_enabled)
+        self.marker_pulse_us = validate_marker_pulse(marker_pulse_us) if self.marker_enabled else 0
         self.active_slots: list[int] = []
+        self._camera_slots: dict[str, int] = {}
+        self._preview = True
         self._pico_factory = pico_factory
         self._pico: Pico | None = None
         self._lock = Lock()
         self._last_hw_ns: dict[str, int] = {}
         self._last_assigned: dict[str, int] = {}
+        self._stopped = False
+        self._telemetry: dict = {}
 
     def prepare(self, handles, preview: bool) -> None:
+        self._preview = bool(preview)
+        self._stopped = False
+        self._last_hw_ns.clear()
+        self._last_assigned.clear()
         cam_slots = [h.config.gpio_slot for h in handles]
         if any(s not in range(1, 6) for s in cam_slots) or len(set(cam_slots)) != len(cam_slots):
             raise ValueError("Assign a unique GPIO slot (GP1–GP5) to each active camera")
+        self._camera_slots = {h.config.view_name: int(h.config.gpio_slot) for h in handles}
         self.active_slots = sorted(set(cam_slots) | set(self.extra_channels))
         validate_pico_trigger(self.period_us, self.pulse_us, self.active_slots)
         self._pico = self._pico_factory(self.port_name)
         self._pico.ensure_idle()
+        active_marker_us = (
+            self.marker_pulse_us
+            if (not self._preview and self.marker_enabled and self._pico.supports_marker)
+            else 0
+        )
+        self._telemetry = {
+            "port": self.port_name,
+            "firmware": getattr(self._pico, "firmware", ""),
+            "camera_slots": dict(self._camera_slots),
+            "active_slots": list(self.active_slots),
+            "period_us": self.period_us,
+            "pulse_us": self.pulse_us,
+            "marker_pin": "GP6",
+            "marker_enabled": bool(not self._preview and self.marker_enabled),
+            "marker_pulse_us": active_marker_us,
+            "markers_emitted": 0,
+            "start_host_monotonic_ns": 0,
+            "end_host_monotonic_ns": 0,
+            "hardware_span_us": 0,
+        }
+        DIAG.info(
+            "pico",
+            f"Prepared External trigger ({'Live' if self._preview else 'Record'} @ {self.fps} Hz)",
+            port=self.port_name,
+            firmware=self._telemetry["firmware"],
+            camera_slots=self._camera_slots,
+            active_slots=[f"GP{s}" for s in self.active_slots],
+            period_us=self.period_us,
+            pulse_us=self.pulse_us,
+            gp6_marker_us=active_marker_us,
+        )
         shared_exp_s = compute_shared_auto_exposure_s([h.config for h in handles], "pico", self.fps)
         for h in handles:
             h.prepare_for_session(
@@ -788,7 +949,33 @@ class PicoSyncController:
     def start_clock(self, target_pulses: int = 0) -> None:
         with self._lock:
             if self._pico is not None:
-                self._pico.start(self.period_us, self.pulse_us, int(target_pulses), self.active_slots)
+                marker_us = self.marker_pulse_us if (not self._preview and self.marker_enabled) else 0
+                self._pico.start(
+                    self.period_us,
+                    self.pulse_us,
+                    int(target_pulses),
+                    self.active_slots,
+                    marker_us=marker_us,
+                )
+                start_ns = time.monotonic_ns()
+                self._telemetry["start_host_monotonic_ns"] = start_ns
+                self._telemetry["target_pulses"] = int(target_pulses)
+                hw_dbg = {}
+                try:
+                    hw_dbg = self._pico.debug_info()
+                    self._telemetry["markers_emitted"] = int(hw_dbg.get("markers", 1 if marker_us > 0 else 0))
+                except Exception as exc:
+                    DIAG.debug("pico", f"Post-start DEBUG query failed: {exc}")
+                DIAG.info(
+                    "pico",
+                    f"Trigger clock started (GP{','.join(str(s) for s in self.active_slots)}"
+                    + (f" + GP6 start/end marker {marker_us} us)" if marker_us > 0 else ")"),
+                    target_pulses=int(target_pulses),
+                    period_us=self.period_us,
+                    pulse_us=self.pulse_us,
+                    marker_us=marker_us,
+                    hw=hw_dbg or None,
+                )
 
     def update_rate(self, fps: int, pulse_us: int | None = None, channels=None) -> None:
         with self._lock:
@@ -800,6 +987,16 @@ class PicoSyncController:
             if self._pico is not None:
                 self._pico.update(new_period, new_high, new_slots)
             self.fps, self.period_us, self.pulse_us, self.active_slots = new_fps, new_period, new_high, new_slots
+            self._telemetry["period_us"] = new_period
+            self._telemetry["pulse_us"] = new_high
+            self._telemetry["active_slots"] = list(new_slots)
+            DIAG.info(
+                "pico",
+                f"Updated Pico rate to {new_fps} Hz",
+                period_us=new_period,
+                pulse_us=new_high,
+                active_slots=[f"GP{s}" for s in new_slots],
+            )
 
     def status(self) -> tuple[bool, int, dict[str, int]]:
         with self._lock:
@@ -813,6 +1010,7 @@ class PicoSyncController:
             prev_id = self._last_assigned.get(view_name, 0)
             prev_hw = self._last_hw_ns.get(view_name, -1)
             hop = 1
+            dt_us = 0.0
             if prev_hw > 0 and frame.hardware_time_ns > prev_hw:
                 dt_us = (frame.hardware_time_ns - prev_hw) / 1000.0
                 hop = max(1, round(dt_us / max(1, self.period_us)))
@@ -820,13 +1018,53 @@ class PicoSyncController:
             self._last_assigned[view_name] = assigned
             if frame.hardware_time_ns > 0:
                 self._last_hw_ns[view_name] = frame.hardware_time_ns
+            if hop > 1:
+                DIAG.anomaly(
+                    f"pico_skip_{view_name}",
+                    "pico",
+                    f"{view_name} skipped {hop - 1} Pico pulse(s) at trigger_id={assigned}",
+                    view=view_name,
+                    gpio=f"GP{self._camera_slots.get(view_name, 0)}",
+                    prev_id=prev_id,
+                    assigned=assigned,
+                    dt_us=round(dt_us, 1),
+                    period_us=self.period_us,
+                )
             return assigned
+
+    def telemetry(self) -> dict:
+        with self._lock:
+            return dict(self._telemetry)
 
     def stop_clock(self) -> int:
         with self._lock:
             if self._pico is None:
-                return 0
-            return self._pico.ensure_idle(timeout=2.0)
+                return int(self._telemetry.get("sent", 0))
+            if self._stopped:
+                return int(self._telemetry.get("sent", 0))
+            sent = self._pico.ensure_idle(timeout=2.0)
+            self._stopped = True
+            self._telemetry["sent"] = sent
+            self._telemetry["end_host_monotonic_ns"] = time.monotonic_ns()
+            hw_dbg = {}
+            try:
+                hw_dbg = self._pico.debug_info()
+                if "markers" in hw_dbg:
+                    self._telemetry["markers_emitted"] = int(hw_dbg["markers"])
+                if "span_us" in hw_dbg:
+                    self._telemetry["hardware_span_us"] = int(hw_dbg["span_us"])
+                self._telemetry["hardware_debug"] = hw_dbg
+            except Exception as exc:
+                DIAG.debug("pico", f"Post-stop DEBUG query failed: {exc}")
+            DIAG.info(
+                "pico",
+                f"Trigger clock stopped (sent={sent}, gp6_markers={self._telemetry.get('markers_emitted', 0)})",
+                sent=sent,
+                markers=self._telemetry.get("markers_emitted", 0),
+                span_ms=round(self._telemetry.get("hardware_span_us", 0) / 1000.0, 3),
+                hw=hw_dbg or None,
+            )
+            return sent
 
     def stop_streams(self, handles) -> None:
         for h in handles:
@@ -837,7 +1075,8 @@ class PicoSyncController:
         with self._lock:
             if self._pico is not None:
                 try:
-                    self._pico.ensure_idle(timeout=1.0)
+                    if not self._stopped:
+                        self._pico.ensure_idle(timeout=1.0)
                 except Exception:
                     pass
                 self._pico.close()
@@ -858,6 +1097,8 @@ def create_sync_controller(sync_settings, *, pico_factory=Pico):
             sync_settings.fps,
             sync_settings.pulse_us,
             sync_settings.pico_channels,
+            marker_enabled=getattr(sync_settings, "marker_enabled", True),
+            marker_pulse_us=getattr(sync_settings, "marker_pulse_us", DEFAULT_MARKER_US),
             pico_factory=pico_factory,
         )
     raise ValueError(f"Unknown sync mode: {mode}")

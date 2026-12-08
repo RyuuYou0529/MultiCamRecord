@@ -23,7 +23,9 @@ from ..engine import AcquisitionEngine, build_session_path
 from ..processing import display_gray8, sample_histogram
 from ..schema import (
     MAX_FPS,
+    MAX_MARKER_US,
     MIN_FPS,
+    MIN_MARKER_US,
     ROI_PRESETS,
     SYNC_MODES,
     CameraConfig,
@@ -39,7 +41,7 @@ from ..schema import (
     shutter_options_for_model,
     validate_hardware_roi,
 )
-from ..sync import MIN_PHASE_US, PicoRunner, detect_daisy_chain, period_from_fps
+from ..sync import MIN_PHASE_US, Pico, PicoRunner, detect_daisy_chain, period_from_fps
 
 
 def _set_text(label: W.QLabel, text: str) -> None:
@@ -576,6 +578,20 @@ class RecorderWindow(W.QMainWindow):
             self.gpio_checks.append(chk)
             gpio_row.addWidget(chk)
 
+        marker_row = W.QHBoxLayout()
+        self.chk_marker = W.QCheckBox("Start / End")
+        self.chk_marker.setChecked(self.profile.sync.marker_enabled)
+        self.chk_marker.toggled.connect(self._on_pico_params_changed)
+        self.sp_marker_us = spin(MIN_MARKER_US, MAX_MARKER_US, self.profile.sync.marker_pulse_us)
+        self.sp_marker_us.setKeyboardTracking(False)
+        self.sp_marker_us.setSingleStep(500)
+        self.sp_marker_us.setSuffix(" µs")
+        self.sp_marker_us.valueChanged.connect(self._on_pico_params_changed)
+        self.btn_marker_test = button("Test GP6", self.test_pico_marker)
+        marker_row.addWidget(self.chk_marker)
+        marker_row.addWidget(self.sp_marker_us, 1)
+        marker_row.addWidget(self.btn_marker_test)
+
         pico_btns = W.QHBoxLayout()
         self.btn_pico_test = button("Start Pulses", self.start_pico_standalone)
         self.btn_pico_stop = button("Stop Pulses", lambda: self.stop_pico_standalone(False))
@@ -588,19 +604,24 @@ class RecorderWindow(W.QMainWindow):
 
         f_p1.addRow("Port", port_row)
         f_p1.addRow("Pulse Width", self.sp_pulse_us)
-        f_p1.addRow("Channels", gpio_row)
+        f_p1.addRow("Camera GPIO", gpio_row)
+        f_p1.addRow("GP6 Marker", marker_row)
         f_p1.addRow("Bench Output", pico_btns)
         f_p1.addRow("", self.lbl_pico_state)
 
         g_p2 = W.QGroupBox("Camera Binding")
         f_p2 = W.QFormLayout(g_p2)
+        slot_row = W.QHBoxLayout()
         self.sp_gpio_slot = spin(0, 5, 0)
         self.sp_gpio_slot.setSpecialValueText("Unassigned")
         self.sp_gpio_slot.valueChanged.connect(self._on_gpio_slot_changed)
+        self.btn_auto_gpio = button("Auto GP1–GP5", self.auto_assign_pico_slots)
+        slot_row.addWidget(self.sp_gpio_slot, 1)
+        slot_row.addWidget(self.btn_auto_gpio)
         self.lbl_pico_bindings = W.QLabel("")
         self.lbl_pico_bindings.setWordWrap(True)
         self.lbl_pico_bindings.setObjectName("subtle")
-        f_p2.addRow("GPIO Slot", self.sp_gpio_slot)
+        f_p2.addRow("GPIO Slot", slot_row)
         f_p2.addRow("", self.lbl_pico_bindings)
 
         l_pico.addWidget(g_p1, 3)
@@ -783,6 +804,8 @@ class RecorderWindow(W.QMainWindow):
         self.profile.sync.pico_channels = [
             i for i, chk in enumerate(self.gpio_checks, start=1) if chk.isChecked()
         ] or [1]
+        self.profile.sync.marker_enabled = self.chk_marker.isChecked()
+        self.profile.sync.marker_pulse_us = int(self.sp_marker_us.value())
         self.profile.recording.folder = new_folder
         self.profile.recording.snapshot_folder = self.ed_snap_folder.text().strip()
         self.profile.recording.prefix = self.ed_prefix.text().strip()
@@ -817,6 +840,8 @@ class RecorderWindow(W.QMainWindow):
             wanted = set(self.profile.sync.pico_channels)
             for idx, chk in enumerate(self.gpio_checks, start=1):
                 chk.setChecked(idx in wanted)
+            self.chk_marker.setChecked(self.profile.sync.marker_enabled)
+            self.sp_marker_us.setValue(self.profile.sync.marker_pulse_us)
             self.ed_folder.setText(self.profile.recording.folder)
             self.ed_snap_folder.setText(self.profile.recording.snapshot_folder)
             self.ed_prefix.setText(self.profile.recording.prefix)
@@ -1348,6 +1373,67 @@ class RecorderWindow(W.QMainWindow):
             if wait:
                 self.pico_runner = None
 
+    def test_pico_marker(self) -> None:
+        if self.busy_task or (self.engine and self.engine.active):
+            return
+        if self.pico_runner and self.pico_runner.active:
+            self.statusBar().showMessage("Stop bench pulses before testing GP6 marker", 4000)
+            return
+        port = self.cb_port.currentText().strip()
+        if not port:
+            self.statusBar().showMessage("Select a Pico serial port first", 4000)
+            return
+        pulse_us = int(self.sp_marker_us.value())
+        self.busy_task = True
+        _set_text(self.status_line, f"Sending GP6 test marker ({pulse_us} µs)...")
+
+        def worker():
+            pico = None
+            try:
+                pico = Pico(port)
+                pico.ensure_idle()
+                emitted = pico.pulse_marker(pulse_us)
+                dbg = pico.debug_info()
+                self.bg_finished.emit("marker", (emitted, dbg), "")
+            except Exception as exc:
+                self.bg_finished.emit("marker", None, str(exc))
+            finally:
+                if pico is not None:
+                    try:
+                        pico.close()
+                    except Exception:
+                        pass
+
+        Thread(target=worker, daemon=True).start()
+
+    def auto_assign_pico_slots(self) -> None:
+        if self.is_recording or not self.configs:
+            return
+        slot = 1
+        assigned = []
+        for idx, cfg in enumerate(self.configs):
+            if cfg.active and slot <= 5:
+                self.configs[idx] = replace(cfg, gpio_slot=slot)
+                if cfg.serial in self.pool.handles:
+                    self.pool.handles[cfg.serial].config = self.configs[idx]
+                assigned.append(slot)
+                slot += 1
+            elif not cfg.active:
+                self.configs[idx] = replace(cfg, gpio_slot=0)
+                if cfg.serial in self.pool.handles:
+                    self.pool.handles[cfg.serial].config = self.configs[idx]
+        with C.QSignalBlocker(self):
+            for idx, chk in enumerate(self.gpio_checks, start=1):
+                with C.QSignalBlocker(chk):
+                    chk.setChecked(idx in assigned)
+        self._rebuild_roster(self.current_cfg.serial if self.current_cfg else None)
+        self._persist()
+        DIAG.info(
+            "pico",
+            "Auto-assigned camera GPIO slots",
+            bindings={c.view_name: f"GP{c.gpio_slot}" for c in self.configs if c.gpio_slot in range(1, 6)},
+        )
+
     def import_profile(self) -> None:
         if self.busy_task or self.is_recording:
             return
@@ -1672,6 +1758,15 @@ class RecorderWindow(W.QMainWindow):
             else:
                 DIAG.error("camera", f"Hardware update failed: {error}")
                 _set_text(self.status_line, f"Update failed: {error}")
+        elif kind == "marker":
+            if not error and payload is not None:
+                emitted, dbg = payload
+                fw = dbg.get("firmware", "MULTICAM6")
+                _set_text(self.status_line, f"GP6 marker sent ({emitted} µs · {fw})")
+                _set_text(self.lbl_pico_state, f"Idle · GP6 test marker sent ({emitted} µs · {fw})")
+            else:
+                _set_text(self.status_line, f"GP6 marker failed: {error}")
+                _set_text(self.lbl_pico_state, f"Error: {error}")
         elif kind == "chain":
             if not error and payload is not None:
                 ordered, chains, msg = payload
@@ -1726,6 +1821,8 @@ class RecorderWindow(W.QMainWindow):
             _set_text(self.lbl_chain_map, "No cameras detected")
 
         bound = [f"GP{c.gpio_slot} ← {c.view_name}" for c in active if c.gpio_slot in range(1, 6)]
+        if self.chk_marker.isChecked():
+            bound.append(f"GP6 → EEG/EMG ({self.sp_marker_us.value()} µs Start/End)")
         _set_text(self.lbl_pico_bindings, ", ".join(bound) if bound else "No GPIO bindings")
 
         sample_path = build_session_path(
@@ -1785,6 +1882,10 @@ class RecorderWindow(W.QMainWindow):
         self.btn_up.setEnabled(can_configure)
         self.btn_down.setEnabled(can_configure)
         self.btn_detect_chain.setEnabled(can_configure and bool(self.configs))
+        self.chk_marker.setEnabled(can_configure)
+        self.sp_marker_us.setEnabled(can_configure and self.chk_marker.isChecked())
+        self.btn_marker_test.setEnabled(idle and not standalone_pico)
+        self.btn_auto_gpio.setEnabled(can_configure and bool(self.configs))
         self.ed_view_name.setEnabled(can_configure and has_cam)
         self.sp_cam_fps.setEnabled(can_configure and has_cam and self.current_mode == "independent")
         self.cb_binning.setEnabled(can_configure and has_cam)

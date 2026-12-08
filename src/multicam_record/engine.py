@@ -507,6 +507,7 @@ class AcquisitionEngine:
             if writer is not None:
                 try:
                     retried = getattr(ctrl, "_retried", None) if ctrl is not None else None
+                    pico_tel = ctrl.telemetry() if (ctrl is not None and hasattr(ctrl, "telemetry")) else None
                     self._log_event(
                         "session_finished",
                         state=self.state.lower(),
@@ -515,6 +516,7 @@ class AcquisitionEngine:
                         committed=dict(self.committed),
                         dropped=dict(self.dropped),
                         retried=dict(retried) if retried else {},
+                        pico=pico_tel,
                         buffer_peak_mib=round(self.buffer.peak / 2**20, 2),
                         error=self.error,
                     )
@@ -527,6 +529,8 @@ class AcquisitionEngine:
                             }
                         )
                     writer.root.attrs["buffer_peak_bytes"] = self.buffer.peak
+                    if pico_tel:
+                        writer.root.attrs["pico"] = pico_tel
                     writer.finish(
                         self.state.lower(),
                         self.error,

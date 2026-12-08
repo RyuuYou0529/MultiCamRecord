@@ -14,7 +14,7 @@ from multicam_record.camera import CameraPool, PcoCameraHandle
 from multicam_record.diagnostics import DIAG
 from multicam_record.engine import AcquisitionEngine
 from multicam_record.schema import RecordingSettings, SyncSettings
-from multicam_record.sync import detect_daisy_chain, period_from_fps, validate_pico_trigger
+from multicam_record.sync import Pico, detect_daisy_chain, period_from_fps, validate_pico_trigger
 
 
 class _MockSdk:
@@ -321,6 +321,159 @@ class EngineAndSyncTests(unittest.TestCase):
                 self.assertIn("logs/multicam.log", names)
                 self.assertIn(f"sessions/{diag_file.name}", names)
             finally:
+                DIAG.close_file()
+
+    def test_pico_gp6_start_end_marker_and_debug_logging(self):
+        class _FakePicoSerial:
+            def __init__(self, port, baud, timeout=2, write_timeout=2):
+                self.port = port
+                self.lines = deque()
+                self.history = []
+                self.running = False
+                self.sent = 0
+                self.total = 0
+                self.period_us = 33333
+                self.high_us = 100
+                self.mask = 0
+                self.marker_us = 0
+                self.markers = 0
+                self.devices = []
+
+            def reset_input_buffer(self):
+                self.lines.clear()
+
+            def write(self, data: bytes):
+                cmd = data.decode("ascii").strip()
+                self.history.append(cmd)
+                parts = cmd.split()
+                verb = parts[0]
+                if verb == "PING":
+                    self.lines.append(b"OK MULTICAM6\n")
+                elif verb == "STATUS":
+                    state = "RUNNING" if self.running else "IDLE"
+                    self.lines.append(f"OK {state} {self.sent}\n".encode("ascii"))
+                elif verb == "MARKER":
+                    pus = int(parts[1]) if len(parts) > 1 else 5000
+                    self.lines.append(f"OK MARKER {pus}\n".encode("ascii"))
+                elif verb == "START":
+                    self.period_us = int(parts[1])
+                    self.high_us = int(parts[2])
+                    self.total = int(parts[3])
+                    self.mask = int(parts[4])
+                    self.marker_us = int(parts[5]) if len(parts) > 5 else 0
+                    self.sent = 0
+                    self.markers = 1 if self.marker_us > 0 else 0
+                    self.running = True
+                    # Emit target frames immediately onto bound mock cameras
+                    n_emit = self.total if self.total > 0 else 3
+                    base_ns = 1_700_000_000_000_000_000
+                    for k in range(n_emit):
+                        hw = base_ns + k * self.period_us * 1000
+                        for dev in self.devices:
+                            dev.fire(0, hw_ns=hw)
+                        self.sent += 1
+                    if self.total > 0:
+                        self.running = False
+                        if self.marker_us > 0:
+                            self.markers += 1
+                    self.lines.append(b"OK START\n")
+                elif verb == "STOP":
+                    if self.running:
+                        self.running = False
+                        if self.marker_us > 0 and self.sent > 0:
+                            self.markers += 1
+                    self.lines.append(b"OK STOP\n")
+                elif verb == "DEBUG":
+                    span_us = max(0, (self.sent - 1) * self.period_us + self.high_us) if self.markers >= 2 else 0
+                    state = "RUNNING" if self.running else "IDLE"
+                    self.lines.append(
+                        f"OK state={state} sent={self.sent} total={self.total} "
+                        f"period_us={self.period_us} high_us={self.high_us} mask={self.mask} "
+                        f"marker_us={self.marker_us} markers={self.markers} span_us={span_us}\n".encode("ascii")
+                    )
+                else:
+                    self.lines.append(b"ERR COMMAND\n")
+
+            def readline(self) -> bytes:
+                return self.lines.popleft() if self.lines else b""
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                DIAG.set_debug(True)
+                DIAG.set_workspace(tmp)
+                d1, d2 = _MockCamera("3001"), _MockCamera("3002")
+                handles = [PcoCameraHandle(d1), PcoCameraHandle(d2)]
+                for idx, h in enumerate(handles, start=1):
+                    h.apply_initial_preset(fps=25)
+                    h.config.view_name = f"cam{idx}"
+                    h.config.gpio_slot = idx
+                    h.config.roi_preset = "512x512"
+                    h.apply_config(h.config, sync_mode="pico", global_fps=25)
+
+                created_serials = []
+
+                def fake_pico_factory(port):
+                    def _ser_factory(p, baud, timeout=2, write_timeout=2):
+                        s = _FakePicoSerial(p, baud, timeout, write_timeout)
+                        s.devices = [d1, d2]
+                        created_serials.append(s)
+                        return s
+
+                    return Pico(port, serial_factory=_ser_factory)
+
+                # Test standalone GP6 marker command first
+                p_test = fake_pico_factory("COM9")
+                self.assertTrue(p_test.supports_marker)
+                self.assertEqual(p_test.pulse_marker(5000), 5000)
+                p_test.close()
+
+                # Test full recording session: GP1+GP2 cameras + GP6 start/end marker
+                engine = AcquisitionEngine(
+                    handles,
+                    SyncSettings(
+                        mode="pico",
+                        fps=25,
+                        pico_port="COM9",
+                        pulse_us=100,
+                        pico_channels=[1, 2],
+                        marker_enabled=True,
+                        marker_pulse_us=5000,
+                    ),
+                    RecordingSettings(folder=tmp, prefix="eeg", seconds=0.2, buffer_gib=0.5),
+                    pico_factory=fake_pico_factory,
+                )
+                engine.run()
+                self.assertEqual(engine.state, "Complete", engine.error)
+                self.assertEqual(engine.pulses_sent, 5)
+                self.assertEqual(engine.committed["cam1"], 5)
+                self.assertEqual(engine.committed["cam2"], 5)
+
+                rec_ser = created_serials[-1]
+                start_cmds = [c for c in rec_ser.history if c.startswith("START ")]
+                self.assertEqual(len(start_cmds), 1)
+                self.assertEqual(start_cmds[0], "START 40000 100 5 3 5000")
+                self.assertEqual(rec_ser.markers, 2)
+
+                # Verify .zarr root metadata stores Pico GP6 telemetry & multicam.log contains [pico] debug traces
+                import zarr
+                root = zarr.open_group(str(engine.path), mode="r")
+                pico_meta = root.attrs["pico"]
+                self.assertEqual(pico_meta["firmware"], "MULTICAM6")
+                self.assertEqual(pico_meta["marker_pin"], "GP6")
+                self.assertEqual(pico_meta["marker_pulse_us"], 5000)
+                self.assertEqual(pico_meta["markers_emitted"], 2)
+                self.assertGreater(pico_meta["hardware_span_us"], 0)
+
+                DIAG.flush()
+                log_text = (Path(tmp) / "logs" / "multicam.log").read_text(encoding="utf-8")
+                self.assertIn("[pico]", log_text)
+                self.assertIn("START 40000 100 5 3 5000", log_text)
+                self.assertIn("gp6_markers=2", log_text)
+            finally:
+                DIAG.set_debug(False)
                 DIAG.close_file()
 
 

@@ -6,6 +6,9 @@ SCHEMA_VERSION = 1
 MIN_FPS = 1
 MAX_FPS = 35
 DEFAULT_FPS = 30
+MIN_MARKER_US = 200
+MAX_MARKER_US = 1_000_000
+DEFAULT_MARKER_US = 5_000
 MIN_GAMMA = 0.10
 MAX_GAMMA = 4.00
 DEFAULT_GAMMA = 1.00
@@ -285,6 +288,8 @@ class SyncSettings:
     pico_port: str = ""
     pulse_us: int = 100
     pico_channels: list[int] = field(default_factory=lambda: [1])
+    marker_enabled: bool = True
+    marker_pulse_us: int = DEFAULT_MARKER_US
 
 
 @dataclass
