@@ -10,7 +10,7 @@ import numpy as np
 from .diagnostics import DIAG
 from .processing import mono8_lut, process_frame
 from .schema import RecordingSettings, SyncSettings, clamp_fps
-from .sync import Pico, create_sync_controller, period_from_fps, stop_handles_parallel
+from .sync import Pico, create_sync_controller, period_from_fps, stop_handles_safely
 
 
 class FrameBuffer(Queue):
@@ -492,7 +492,7 @@ class AcquisitionEngine:
                     pass
                 ctrl.close()
             else:
-                stop_handles_parallel(self.handles)
+                stop_handles_safely(self.handles)
 
             if disk_thread is not None:
                 self.buffer.put(None)

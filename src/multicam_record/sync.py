@@ -572,31 +572,14 @@ def detect_pico_gp_slots(
     return slot_map, msg
 
 
-def stop_handles_parallel(handles) -> None:
-    """Stop acquisition streams across all cameras concurrently to avoid serialized USB teardown."""
-    items = list(handles or ())
-    if not items:
-        return
-    for h in items:
+def stop_handles_safely(handles) -> None:
+    """Stop acquisition streams sequentially with per-camera isolation (PCO_Recorder.dll is not thread-safe)."""
+    for h in list(handles or ()):
         h.next_beat_ns = 0
-    if len(items) == 1:
-        try:
-            items[0].stop_stream()
-        except Exception:
-            pass
-        return
-
-    def _stop_one(h) -> None:
         try:
             h.stop_stream()
         except Exception:
             pass
-
-    threads = [Thread(target=_stop_one, args=(h,), daemon=True) for h in items]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=8.0)
 
 
 # ---------------------------------------------------------------------------
@@ -635,7 +618,7 @@ class IndependentSyncController:
         return 0
 
     def stop_streams(self, handles) -> None:
-        stop_handles_parallel(handles)
+        stop_handles_safely(handles)
 
     def close(self) -> None:
         self._running = False
@@ -801,7 +784,7 @@ class SoftwareSyncController:
             return self._pulses_sent
 
     def stop_streams(self, handles) -> None:
-        stop_handles_parallel(handles)
+        stop_handles_safely(handles)
 
     def close(self) -> None:
         self.stop_clock()
@@ -961,7 +944,7 @@ class DaisyChainSyncController:
             return self._head_pulses or self._pulses_sent
 
     def stop_streams(self, handles) -> None:
-        stop_handles_parallel(handles)
+        stop_handles_safely(handles)
 
     def close(self) -> None:
         self.stop_clock()
@@ -1182,7 +1165,7 @@ class PicoSyncController:
             return sent
 
     def stop_streams(self, handles) -> None:
-        stop_handles_parallel(handles)
+        stop_handles_safely(handles)
 
     def close(self) -> None:
         with self._lock:

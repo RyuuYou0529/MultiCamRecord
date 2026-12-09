@@ -19,7 +19,7 @@ from multicam_record.sync import (
     detect_daisy_chain,
     detect_pico_gp_slots,
     period_from_fps,
-    stop_handles_parallel,
+    stop_handles_safely,
     validate_pico_trigger,
 )
 
@@ -572,22 +572,27 @@ class EngineAndSyncTests(unittest.TestCase):
         self.assertEqual(slot_map, {"61001654": 1, "61000888": 3, "61002364": 4})
         self.assertIn("Pico GP detected (3/3)", msg)
 
-    def test_parallel_stop_and_camera_stall_detection(self):
-        class _SlowHandle:
-            def __init__(self):
+    def test_safe_sequential_stop_isolation(self):
+        order = []
+
+        class _StubHandle:
+            def __init__(self, idx, fail=False):
+                self.idx = idx
+                self.fail = fail
                 self.next_beat_ns = 123
                 self.stopped = False
 
             def stop_stream(self):
-                time.sleep(0.18)
+                order.append(self.idx)
+                if self.fail:
+                    raise RuntimeError("wedged usb")
                 self.stopped = True
 
-        slow = [_SlowHandle() for _ in range(4)]
-        t0 = time.perf_counter()
-        stop_handles_parallel(slow)
-        dt = time.perf_counter() - t0
-        self.assertTrue(all(h.stopped and h.next_beat_ns == 0 for h in slow))
-        self.assertLess(dt, 0.50, f"Expected parallel stop < 0.50s, took {dt:.3f}s")
+        handles = [_StubHandle(1), _StubHandle(2, fail=True), _StubHandle(3)]
+        stop_handles_safely(handles)
+        self.assertEqual(order, [1, 2, 3])
+        self.assertTrue(handles[0].stopped and handles[2].stopped)
+        self.assertTrue(all(h.next_beat_ns == 0 for h in handles))
 
 
 if __name__ == "__main__":

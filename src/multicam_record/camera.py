@@ -928,13 +928,13 @@ class PcoCameraHandle:
         return delta, Frame(pixels, hw_ns, received_ns, frame_id)
 
     def stop_stream(self) -> None:
-        with self._lock:
+        with _SDK_CONFIG_LOCK, self._lock:
             _ensure_stopped(self.device)
             self._streaming = False
             self._halted = False
 
     def close(self) -> None:
-        with self._lock:
+        with _SDK_CONFIG_LOCK, self._lock:
             _ensure_stopped(self.device)
             self._streaming = False
             try:
