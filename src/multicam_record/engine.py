@@ -10,7 +10,7 @@ import numpy as np
 from .diagnostics import DIAG
 from .processing import mono8_lut, process_frame
 from .schema import RecordingSettings, SyncSettings, clamp_fps
-from .sync import Pico, create_sync_controller, period_from_fps
+from .sync import Pico, create_sync_controller, period_from_fps, stop_handles_parallel
 
 
 class FrameBuffer(Queue):
@@ -123,6 +123,8 @@ class AcquisitionEngine:
         self.dropped = {n: 0 for n in names}
         self.retried = {n: 0 for n in names}
         self.live_fps = {n: 0.0 for n in names}
+        self.stalled: dict[str, float] = {}
+        self.last_cam_frame_ns = {n: 0 for n in names}
         self.errors: dict[str, str] = {}
         self.pulses_sent = 0
         self.pending_bytes = 0
@@ -197,7 +199,9 @@ class AcquisitionEngine:
                     if not delta:
                         continue
                     self.received[name] += delta
-                    self.last_frame_ns = time.monotonic_ns()
+                    now_ns = time.monotonic_ns()
+                    self.last_frame_ns = now_ns
+                    self.last_cam_frame_ns[name] = now_ns
                     now = time.monotonic()
                     if now - fps_stamp >= 0.4:
                         self.live_fps[name] = (self.received[name] - fps_count) / (now - fps_stamp)
@@ -340,6 +344,9 @@ class AcquisitionEngine:
 
             self.origin_ns = time.monotonic_ns()
             self.last_frame_ns = self.origin_ns
+            for h in self.handles:
+                self.last_cam_frame_ns[h.config.view_name] = self.origin_ns
+            self.stalled.clear()
             if writer is not None:
                 writer.root.attrs["capture_origin_ns"] = self.origin_ns
 
@@ -369,6 +376,35 @@ class AcquisitionEngine:
                         self.retried[k] = v
 
                 now_m = time.monotonic()
+                if not self._stopping:
+                    stall_threshold_s = max(3.0, max_cycle_s * 5.0)
+                    rig_running = (
+                        self.sync.mode == "independent"
+                        or self.pulses_sent >= 3
+                        or any(v >= 3 for v in self.received.values())
+                    )
+                    if rig_running:
+                        now_ns = time.monotonic_ns()
+                        for h in self.handles:
+                            name = h.config.view_name
+                            last_ns = self.last_cam_frame_ns.get(name, self.origin_ns) or self.origin_ns
+                            quiet_s = (now_ns - last_ns) / 1e9
+                            if quiet_s >= stall_threshold_s:
+                                self.stalled[name] = round(quiet_s, 1)
+                                self.live_fps[name] = 0.0
+                                DIAG.anomaly(
+                                    f"stall_{name}",
+                                    "camera",
+                                    f"{name} ({h.serial}) stalled: no new frames for {quiet_s:.1f}s "
+                                    f"(rx={self.received[name]}, pulses={self.pulses_sent})",
+                                    view=name,
+                                    serial=h.serial,
+                                    rx=self.received[name],
+                                    pulses=self.pulses_sent,
+                                )
+                            elif name in self.stalled:
+                                self.stalled.pop(name, None)
+
                 if now_m >= next_hb_t:
                     next_hb_t = now_m + (30.0 if self.preview else 10.0)
                     DIAG.info(
@@ -456,11 +492,7 @@ class AcquisitionEngine:
                     pass
                 ctrl.close()
             else:
-                for h in self.handles:
-                    try:
-                        h.stop_stream()
-                    except Exception:
-                        pass
+                stop_handles_parallel(self.handles)
 
             if disk_thread is not None:
                 self.buffer.put(None)

@@ -317,7 +317,7 @@ class RecorderWindow(W.QMainWindow):
         bar.setSpacing(8)
         root.addLayout(bar)
 
-        self.btn_scan = button("Scan & Init", self.scan_cameras, object_name="primary")
+        self.btn_scan = button("Scan && Init", self.scan_cameras, object_name="primary")
         self.btn_import = button("Import", self.import_profile)
         self.btn_export = button("Export", self.export_profile)
         self.btn_inspector = button("Inspector", self.open_inspector)
@@ -2248,11 +2248,13 @@ class RecorderWindow(W.QMainWindow):
             title = f"{prefix}{c.view_name}  ·  {short_m}"
             fps_val = eng.live_fps.get(c.view_name, 0.0) if eng else 0.0
             drop_val = eng.dropped.get(c.view_name, 0) if eng else 0
-            meta = (
-                f"{fps_val:.1f} FPS" + (f" · drop {drop_val}" if drop_val else "")
-                if running
-                else f"{c.roi[2]}×{c.roi[3]}"
-            )
+            stall_s = eng.stalled.get(c.view_name) if (running and eng) else None
+            if stall_s is not None:
+                meta = f"STALLED ({stall_s:.0f}s)"
+            elif running:
+                meta = f"{fps_val:.1f} FPS" + (f" · drop {drop_val}" if drop_val else "")
+            else:
+                meta = f"{c.roi[2]}×{c.roi[3]}"
             err = eng.errors.get(c.view_name) if eng else None
             empty = f"Error\n{err}" if err else ("Starting..." if (running and eng.state == "Preparing") else "Idle")
             frame = eng.latest.get(c.view_name) if eng else None

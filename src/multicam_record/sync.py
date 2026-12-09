@@ -540,13 +540,7 @@ def detect_pico_gp_slots(
         for slot in channels:
             if slot not in range(1, 6):
                 continue
-            pico.start(
-                period_us=probe_period,
-                pulse_us=pulse,
-                total_pulses=1,
-                channels=[slot],
-                marker_us=0,
-            )
+            pico.start(probe_period, pulse, 1, [slot], marker_us=0)
             time.sleep(wait_s)
             pico.ensure_idle(timeout=0.5)
             after = {h.serial: h.proc_count() for h in handles}
@@ -576,6 +570,33 @@ def detect_pico_gp_slots(
     else:
         msg = f"No cameras responded to GP1–GP5 on {port.strip()}"
     return slot_map, msg
+
+
+def stop_handles_parallel(handles) -> None:
+    """Stop acquisition streams across all cameras concurrently to avoid serialized USB teardown."""
+    items = list(handles or ())
+    if not items:
+        return
+    for h in items:
+        h.next_beat_ns = 0
+    if len(items) == 1:
+        try:
+            items[0].stop_stream()
+        except Exception:
+            pass
+        return
+
+    def _stop_one(h) -> None:
+        try:
+            h.stop_stream()
+        except Exception:
+            pass
+
+    threads = [Thread(target=_stop_one, args=(h,), daemon=True) for h in items]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=8.0)
 
 
 # ---------------------------------------------------------------------------
@@ -614,9 +635,7 @@ class IndependentSyncController:
         return 0
 
     def stop_streams(self, handles) -> None:
-        for h in handles:
-            h.next_beat_ns = 0
-            h.stop_stream()
+        stop_handles_parallel(handles)
 
     def close(self) -> None:
         self._running = False
@@ -782,9 +801,7 @@ class SoftwareSyncController:
             return self._pulses_sent
 
     def stop_streams(self, handles) -> None:
-        for h in handles:
-            h.next_beat_ns = 0
-            h.stop_stream()
+        stop_handles_parallel(handles)
 
     def close(self) -> None:
         self.stop_clock()
@@ -944,9 +961,7 @@ class DaisyChainSyncController:
             return self._head_pulses or self._pulses_sent
 
     def stop_streams(self, handles) -> None:
-        for h in handles:
-            h.next_beat_ns = 0
-            h.stop_stream()
+        stop_handles_parallel(handles)
 
     def close(self) -> None:
         self.stop_clock()
@@ -1167,9 +1182,7 @@ class PicoSyncController:
             return sent
 
     def stop_streams(self, handles) -> None:
-        for h in handles:
-            h.next_beat_ns = 0
-            h.stop_stream()
+        stop_handles_parallel(handles)
 
     def close(self) -> None:
         with self._lock:

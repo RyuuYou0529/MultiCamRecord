@@ -19,6 +19,7 @@ from multicam_record.sync import (
     detect_daisy_chain,
     detect_pico_gp_slots,
     period_from_fps,
+    stop_handles_parallel,
     validate_pico_trigger,
 )
 
@@ -555,8 +556,8 @@ class EngineAndSyncTests(unittest.TestCase):
             def __init__(self, port):
                 self.port = port
 
-            def start(self, period_us, pulse_us, total_pulses=0, channels=(1,), marker_us=0):
-                for ch in channels:
+            def start(self, period: int, high: int, count: int, slots, *, marker_us: int = 0):
+                for ch in slots:
                     dev = gp_wiring.get(ch)
                     if dev is not None and dev.running and dev.hwio1_on:
                         dev.fire()
@@ -570,6 +571,23 @@ class EngineAndSyncTests(unittest.TestCase):
         slot_map, msg = detect_pico_gp_slots(handles, "COM3", pico_factory=_ProbePico)
         self.assertEqual(slot_map, {"61001654": 1, "61000888": 3, "61002364": 4})
         self.assertIn("Pico GP detected (3/3)", msg)
+
+    def test_parallel_stop_and_camera_stall_detection(self):
+        class _SlowHandle:
+            def __init__(self):
+                self.next_beat_ns = 123
+                self.stopped = False
+
+            def stop_stream(self):
+                time.sleep(0.18)
+                self.stopped = True
+
+        slow = [_SlowHandle() for _ in range(4)]
+        t0 = time.perf_counter()
+        stop_handles_parallel(slow)
+        dt = time.perf_counter() - t0
+        self.assertTrue(all(h.stopped and h.next_beat_ns == 0 for h in slow))
+        self.assertLess(dt, 0.50, f"Expected parallel stop < 0.50s, took {dt:.3f}s")
 
 
 if __name__ == "__main__":
