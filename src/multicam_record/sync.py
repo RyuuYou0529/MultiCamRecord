@@ -523,17 +523,34 @@ def detect_pico_gp_slots(
     probe_period = max(5000, pulse + 2000)
     pico = pico_factory(port.strip())
     slot_map: dict[str, int] = {h.serial: 0 for h in handles}
+    armed = []
     try:
         for h in handles:
-            h.configure_for_chain_probe(expos_out=False)
+            try:
+                h.configure_for_chain_probe(expos_out=False)
+                armed.append(h)
+            except Exception as exc:
+                DIAG.warn("pico", f"GP probe skipped unresponsive camera {h.config.view_name} ({h.serial}): {exc}")
+        if not armed:
+            return slot_map, "No cameras ready for GP probe"
         time.sleep(0.065)
-        counts = {h.serial: h.proc_count() for h in handles}
+        counts: dict[str, int] = {}
+        live_armed = []
+        for h in armed:
+            try:
+                counts[h.serial] = h.proc_count()
+                live_armed.append(h)
+            except Exception:
+                pass
+        armed = live_armed
+        if not armed:
+            return slot_map, "No cameras ready for GP probe"
         max_cycle_s = max(
             max(
                 float(h.config.effective_exposure_ms) / 1000.0,
                 (1.0 / float(h.config.estimated_fps)) if (h.config.estimated_fps and h.config.estimated_fps > 0) else 0.045,
             )
-            for h in handles
+            for h in armed
         )
         wait_s = max(0.065, max_cycle_s + 0.030)
 
@@ -543,17 +560,21 @@ def detect_pico_gp_slots(
             pico.start(probe_period, pulse, 1, [slot], marker_us=0)
             time.sleep(wait_s)
             pico.ensure_idle(timeout=0.5)
-            after = {h.serial: h.proc_count() for h in handles}
-            for h in handles:
-                if after[h.serial] - counts[h.serial] >= 1 and slot_map[h.serial] == 0:
+            for h in list(armed):
+                try:
+                    cnt = h.proc_count()
+                except Exception:
+                    armed.remove(h)
+                    continue
+                if cnt - counts[h.serial] >= 1 and slot_map[h.serial] == 0:
                     slot_map[h.serial] = int(slot)
-            counts = after
+                counts[h.serial] = cnt
     finally:
         try:
             pico.close()
         except Exception:
             pass
-        for h in handles:
+        for h in armed:
             try:
                 h.stop_stream()
             except Exception:

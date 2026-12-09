@@ -95,7 +95,7 @@ def style(app: W.QApplication) -> None:
         QComboBox:editable QLineEdit, QAbstractSpinBox QLineEdit {
             border: none; padding: 0; min-height: 0;
         }
-        QPushButton { padding: 3px 11px; }
+        QPushButton { padding: 3px 9px; }
         QPushButton:hover, QTabBar::tab:!selected:hover { background: #edf4fc; }
         QPushButton:pressed { background: #dceafa; }
         QPushButton#primary { background: #1866af; color: white; border-color: #1866af; font-weight: 600; }

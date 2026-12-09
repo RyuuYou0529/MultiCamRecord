@@ -1023,6 +1023,8 @@ class CameraPool:
         configs: list[CameraConfig],
         sync_mode: str = "daisy_chain",
         global_fps: int = DEFAULT_FPS,
+        *,
+        skip_failed: bool = False,
     ) -> list[CameraConfig]:
         if not configs:
             return []
@@ -1064,7 +1066,30 @@ class CameraPool:
                     )
                     raise
 
-            results = {c.serial: _apply_one(c, shared_exp_s) for c in configs}
+            results: dict[str, CameraConfig] = {}
+            failed: list[tuple[CameraConfig, Exception]] = []
+            for c in configs:
+                try:
+                    results[c.serial] = _apply_one(c, shared_exp_s)
+                except Exception as exc:
+                    if not skip_failed:
+                        raise
+                    failed.append((c, exc))
+                    bad_handle = self.handles.pop(c.serial, None)
+                    merged_view.pop(c.serial, None)
+                    if bad_handle is not None:
+                        try:
+                            bad_handle.close()
+                        except Exception:
+                            pass
+                    DIAG.warn(
+                        "scan",
+                        f"Skipped unresponsive camera {c.view_name or c.serial} ({c.serial}): {exc}",
+                        serial=c.serial,
+                    )
+
+            if failed and not results:
+                raise failed[-1][1]
 
             # If a geometry/rate change shifted the rig-wide readout bottleneck, sync all active auto-exposure peers
             for ser, updated in results.items():
@@ -1084,9 +1109,13 @@ class CameraPool:
                     )
                 ]
                 for c in need_realign:
-                    results[c.serial] = _apply_one(c, new_shared_s)
+                    try:
+                        results[c.serial] = _apply_one(c, new_shared_s)
+                    except Exception:
+                        if not skip_failed:
+                            raise
 
-            ordered_serials = [c.serial for c in configs]
+            ordered_serials = [c.serial for c in configs if c.serial in results]
             for ser in results:
                 if ser not in ordered_serials:
                     ordered_serials.append(ser)

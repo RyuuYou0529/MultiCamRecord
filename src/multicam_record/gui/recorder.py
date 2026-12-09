@@ -258,7 +258,7 @@ class RecorderWindow(W.QMainWindow):
         super().__init__()
         self._pico_factory = pico_factory
         self.setWindowTitle("MultiCam · Recorder")
-        self.resize(1240, 830)
+        self.resize(1220, 820)
 
         DIAG.install_crash_hooks()
         self.rig_path = Path(rig_path) if rig_path else DEFAULT_RIG_PATH
@@ -309,12 +309,12 @@ class RecorderWindow(W.QMainWindow):
         page.setObjectName("page")
         self.setCentralWidget(page)
         root = W.QVBoxLayout(page)
-        root.setContentsMargins(14, 12, 14, 10)
-        root.setSpacing(10)
+        root.setContentsMargins(10, 10, 10, 8)
+        root.setSpacing(8)
 
         # 1. Top Toolbar
         bar = W.QHBoxLayout()
-        bar.setSpacing(8)
+        bar.setSpacing(5)
         root.addLayout(bar)
 
         self.btn_scan = button("Scan && Init", self.scan_cameras, object_name="primary")
@@ -326,7 +326,7 @@ class RecorderWindow(W.QMainWindow):
         bar.addWidget(self.btn_export)
         bar.addWidget(self.btn_inspector)
 
-        bar.addSpacing(8)
+        bar.addSpacing(4)
         bar.addWidget(W.QLabel("View:"))
         self.view_mode = W.QComboBox()
         self.view_mode.addItem("Grid", "grid")
@@ -339,7 +339,7 @@ class RecorderWindow(W.QMainWindow):
         self.chk_hist.toggled.connect(self._on_hist_toggled)
         bar.addWidget(self.chk_hist)
 
-        bar.addSpacing(10)
+        bar.addSpacing(4)
         bar.addWidget(W.QLabel("Sync:"))
         self.mode_combo = W.QComboBox()
         for code, label in SYNC_MODES:
@@ -561,8 +561,10 @@ class RecorderWindow(W.QMainWindow):
         # Index 2: External (Pico)
         p_pico = W.QWidget()
         l_pico = W.QHBoxLayout(p_pico)
+        l_pico.setSpacing(8)
         g_p1 = W.QGroupBox("External Trigger")
         f_p1 = W.QFormLayout(g_p1)
+        f_p1.setHorizontalSpacing(8)
         self.cb_port = W.QComboBox()
         self.cb_port.setEditable(True)
         self.cb_port.editTextChanged.connect(self._on_pico_params_changed)
@@ -616,19 +618,20 @@ class RecorderWindow(W.QMainWindow):
 
         g_p2 = W.QGroupBox("Camera Binding")
         f_p2 = W.QFormLayout(g_p2)
-        slot_row = W.QHBoxLayout()
+        f_p2.setHorizontalSpacing(8)
         self.sp_gpio_slot = spin(0, 5, 0)
         self.sp_gpio_slot.setSpecialValueText("Unassigned")
         self.sp_gpio_slot.valueChanged.connect(self._on_gpio_slot_changed)
+        gp_btns = W.QHBoxLayout()
         self.btn_detect_gpio = button("Detect GP", self.detect_pico_slots, object_name="primary")
         self.btn_auto_gpio = button("Auto GP1–GP5", self.auto_assign_pico_slots)
-        slot_row.addWidget(self.sp_gpio_slot, 1)
-        slot_row.addWidget(self.btn_detect_gpio)
-        slot_row.addWidget(self.btn_auto_gpio)
+        gp_btns.addWidget(self.btn_detect_gpio)
+        gp_btns.addWidget(self.btn_auto_gpio)
         self.lbl_pico_bindings = W.QLabel("")
         self.lbl_pico_bindings.setWordWrap(True)
         self.lbl_pico_bindings.setObjectName("subtle")
-        f_p2.addRow("GPIO Slot", slot_row)
+        f_p2.addRow("GPIO Slot", self.sp_gpio_slot)
+        f_p2.addRow("", gp_btns)
         f_p2.addRow("", self.lbl_pico_bindings)
 
         l_pico.addWidget(g_p1, 3)
@@ -946,11 +949,17 @@ class RecorderWindow(W.QMainWindow):
                                         self.pool.handles[cfg.serial].config = cfg
                         except Exception as probe_exc:
                             DIAG.warn("pico", f"Auto Pico GP probe skipped on scan: {probe_exc}")
-                    found = self.pool.apply_configs(found, sync_mode=mode, global_fps=fps)
+                    before_serials = [c.serial for c in found]
+                    found = self.pool.apply_configs(found, sync_mode=mode, global_fps=fps, skip_failed=True)
+                    kept_serials = {c.serial for c in found}
+                    skipped = [ser for ser in before_serials if ser not in kept_serials]
                     found = normalize_camera_order_and_names(found, sync_mode=mode)
                     for cfg in found:
                         if cfg.serial in self.pool.handles:
                             self.pool.handles[cfg.serial].config = cfg
+                    if skipped:
+                        skip_note = f"skipped unresponsive: {', '.join(skipped)}"
+                        pico_probe_msg = f"{pico_probe_msg} · {skip_note}" if pico_probe_msg else skip_note
                 self.bg_finished.emit("scan", (found, chain_info, pico_probe_msg), "")
             except Exception as exc:
                 self.bg_finished.emit("scan", ([], None, ""), str(exc))

@@ -594,6 +594,23 @@ class EngineAndSyncTests(unittest.TestCase):
         self.assertTrue(handles[0].stopped and handles[2].stopped)
         self.assertTrue(all(h.next_beat_ns == 0 for h in handles))
 
+        # CameraPool.apply_configs(skip_failed=True) isolates 1 wedged USB camera so healthy cameras stay online
+        ok_cam = _MockCamera("61001654", "pco.edge 4.2m LT")
+        bad_cam = _MockCamera("61002364", "pco.edge 5.5m USB")
+        h_ok, h_bad = PcoCameraHandle(ok_cam), PcoCameraHandle(bad_cam)
+        h_ok.prepare_default_preset(fps=24)
+        h_bad.prepare_default_preset(fps=24)
+
+        def _fail_apply(*args, **kwargs):
+            raise RuntimeError("CameraException 0xa0342005: USB 3.0 Timeout")
+
+        h_bad.apply_config = _fail_apply
+        pool = CameraPool(scanner=lambda _: [h_ok, h_bad])
+        scanned = pool.scan(sync_mode="pico", configure_new=False)
+        applied = pool.apply_configs(scanned, sync_mode="pico", global_fps=24, skip_failed=True)
+        self.assertEqual([c.serial for c in applied], ["61001654"])
+        self.assertNotIn("61002364", pool.handles)
+
 
 if __name__ == "__main__":
     unittest.main()
