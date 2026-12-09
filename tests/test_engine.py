@@ -14,7 +14,13 @@ from multicam_record.camera import CameraPool, PcoCameraHandle
 from multicam_record.diagnostics import DIAG
 from multicam_record.engine import AcquisitionEngine
 from multicam_record.schema import RecordingSettings, SyncSettings
-from multicam_record.sync import Pico, detect_daisy_chain, period_from_fps, validate_pico_trigger
+from multicam_record.sync import (
+    Pico,
+    detect_daisy_chain,
+    detect_pico_gp_slots,
+    period_from_fps,
+    validate_pico_trigger,
+)
 
 
 class _MockSdk:
@@ -533,6 +539,37 @@ class EngineAndSyncTests(unittest.TestCase):
         h_nodel.apply_initial_preset(fps=30)
         cfg_nodel = h_nodel.apply_config(h_nodel.config, sync_mode="daisy_chain", global_fps=30, is_chain_head=True)
         self.assertEqual(cfg_nodel.effective_delay_ms, 0.0)
+
+    def test_detect_pico_gp_slots(self):
+        devs = [
+            _MockCamera("61002364", "pco.edge 5.5m USB"),
+            _MockCamera("61001654", "pco.edge 4.2m LT"),
+            _MockCamera("61000888", "pco.edge 5.5m USB"),
+        ]
+        gp_wiring = {1: devs[1], 3: devs[2], 4: devs[0]}
+        handles = [PcoCameraHandle(d) for d in devs]
+        for h in handles:
+            h.prepare_default_preset(fps=30)
+
+        class _ProbePico:
+            def __init__(self, port):
+                self.port = port
+
+            def start(self, period_us, pulse_us, total_pulses=0, channels=(1,), marker_us=0):
+                for ch in channels:
+                    dev = gp_wiring.get(ch)
+                    if dev is not None and dev.running and dev.hwio1_on:
+                        dev.fire()
+
+            def ensure_idle(self, timeout=1.0):
+                return 1
+
+            def close(self):
+                pass
+
+        slot_map, msg = detect_pico_gp_slots(handles, "COM3", pico_factory=_ProbePico)
+        self.assertEqual(slot_map, {"61001654": 1, "61000888": 3, "61002364": 4})
+        self.assertIn("Pico GP detected (3/3)", msg)
 
 
 if __name__ == "__main__":

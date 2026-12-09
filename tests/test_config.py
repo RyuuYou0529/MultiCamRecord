@@ -20,6 +20,7 @@ from multicam_record.schema import (
     SyncSettings,
     centered_roi,
     ensure_unique_view_names,
+    normalize_camera_order_and_names,
     validate_hardware_roi,
 )
 
@@ -50,8 +51,8 @@ class ConfigAndProcessingTests(unittest.TestCase):
             rig_file = Path(tmp) / "rig.toml"
             cams = ensure_unique_view_names(
                 [
-                    CameraConfig(serial="101", model="pco.edge 4.2m LT", view_name="cam", gamma=0.6),
-                    CameraConfig(serial="102", model="pco.edge 5.5m USB", view_name="cam", gamma=1.8),
+                    CameraConfig(serial="101", model="pco.edge 4.2m LT", view_name="cam", black=120, white=4500, gamma=0.6),
+                    CameraConfig(serial="102", model="pco.edge 5.5m USB", view_name="cam", black=300, white=9000, gamma=1.8),
                 ]
             )
             self.assertEqual([c.view_name for c in cams], ["cam", "cam_2"])
@@ -77,8 +78,22 @@ class ConfigAndProcessingTests(unittest.TestCase):
             self.assertTrue(reloaded.debug_mode)
             applied = reloaded.apply_to_camera(CameraConfig(serial="102"), 2)
             self.assertEqual(applied.view_name, "cam_2")
-            # Gamma is intentionally not persisted in rig.toml; Recorder always starts at 1.0
+            # Display levels (black, white, gamma) are intentionally not persisted in rig.toml
+            self.assertEqual(applied.black, 0)
+            self.assertEqual(applied.white, 65535)
             self.assertEqual(applied.gamma, 1.0)
+
+            # External (Pico) GP1-GP5 sorting & clean camX naming (no cam1_2 / cam2_2 suffixes)
+            messy = [
+                CameraConfig(serial="61002364", view_name="cam2_2", gpio_slot=4),
+                CameraConfig(serial="61001654", view_name="cam2", gpio_slot=1),
+                CameraConfig(serial="61006017", view_name="cam1_2", gpio_slot=5),
+                CameraConfig(serial="61000888", view_name="cam1", gpio_slot=2),
+                CameraConfig(serial="61007943", view_name="top", gpio_slot=3),
+            ]
+            norm = normalize_camera_order_and_names(messy, sync_mode="pico")
+            self.assertEqual([c.gpio_slot for c in norm], [1, 2, 3, 4, 5])
+            self.assertEqual([c.view_name for c in norm], ["cam1", "cam2", "top", "cam4", "cam5"])
 
     def test_pixel_processing_and_histogram(self):
         raw = np.array([[0, 1000, 2000]], dtype=np.uint16)

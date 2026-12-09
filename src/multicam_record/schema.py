@@ -55,6 +55,14 @@ def clean_view_name(name: str, fallback: str = "cam1") -> str:
     return cleaned or fallback
 
 
+_AUTO_CAM_NAME_RE = re.compile(r"^cam\d+(?:_\d+)?$", re.IGNORECASE)
+
+
+def is_auto_view_name(name: str) -> bool:
+    text = (name or "").strip()
+    return not text or bool(_AUTO_CAM_NAME_RE.match(text))
+
+
 def ensure_unique_view_names(configs: list["CameraConfig"]) -> list["CameraConfig"]:
     used = set()
     out = []
@@ -67,6 +75,65 @@ def ensure_unique_view_names(configs: list["CameraConfig"]) -> list["CameraConfi
             suffix += 1
         used.add(candidate)
         out.append(replace(cfg, view_name=candidate) if candidate != cfg.view_name else cfg)
+    return out
+
+
+def normalize_camera_order_and_names(
+    configs: list["CameraConfig"],
+    sync_mode: str = "daisy_chain",
+) -> list["CameraConfig"]:
+    """
+    Order cameras by Pico GP1-GP5 slot in External mode (or chain_order otherwise)
+    and align default camX names cleanly to their slot/index without _2 suffixes.
+    Custom user names (non-camX) are preserved.
+    """
+    ordered = list(configs)
+    if sync_mode == "pico":
+        ordered.sort(
+            key=lambda c: (
+                c.gpio_slot if 1 <= int(c.gpio_slot) <= 5 else 99,
+                c.chain_order if int(c.chain_order) > 0 else 9999,
+                c.serial,
+            )
+        )
+    else:
+        ordered.sort(key=lambda c: (c.chain_order if int(c.chain_order) > 0 else 9999, c.serial))
+
+    used: set[str] = set()
+    resolved: list[str] = [""] * len(ordered)
+    # First preserve explicit custom names (anything not matching auto camN / camN_M)
+    for i, cfg in enumerate(ordered):
+        if not is_auto_view_name(cfg.view_name):
+            base = clean_view_name(cfg.view_name, f"cam{i + 1}")
+            cand = base
+            suffix = 2
+            while cand in used:
+                cand = f"{base}_{suffix}"
+                suffix += 1
+            resolved[i] = cand
+            used.add(cand)
+
+    # Assign clean cam1..camN to auto-named cameras, matching GP slot in External mode
+    for i, cfg in enumerate(ordered):
+        if resolved[i]:
+            continue
+        preferred = cfg.gpio_slot if (sync_mode == "pico" and 1 <= int(cfg.gpio_slot) <= 5) else (i + 1)
+        cand = f"cam{preferred}"
+        if cand in used:
+            k = 1
+            while f"cam{k}" in used:
+                k += 1
+            cand = f"cam{k}"
+        resolved[i] = cand
+        used.add(cand)
+
+    out = []
+    for idx, (cfg, name) in enumerate(zip(ordered, resolved), start=1):
+        new_order = cfg.chain_order if sync_mode == "pico" and cfg.chain_order > 0 else idx
+        if cfg.view_name != name or cfg.chain_order != new_order:
+            out.append(replace(cfg, view_name=name, chain_order=new_order))
+        else:
+            out.append(cfg)
     return out
 
 

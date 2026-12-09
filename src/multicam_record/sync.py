@@ -502,6 +502,82 @@ def detect_daisy_chain(handles) -> tuple[list[str], list[list[str]], str]:
     return ordered, groups, msg
 
 
+def detect_pico_gp_slots(
+    handles,
+    port: str,
+    *,
+    pulse_us: int = 100,
+    channels: tuple[int, ...] = (1, 2, 3, 4, 5),
+    pico_factory=Pico,
+) -> tuple[dict[str, int], str]:
+    """
+    Probe physical Pico GP1-GP5 -> camera SMA #1 wiring by emitting one single pulse per GP channel.
+    Returns ({serial: gp_slot}, status_message). Unresponsive cameras map to slot 0.
+    """
+    if not handles:
+        return {}, "No cameras online"
+    if not (port or "").strip():
+        raise ValueError("Select a Pico serial port before probing GP1–GP5")
+
+    pulse = max(20, int(pulse_us))
+    probe_period = max(5000, pulse + 2000)
+    pico = pico_factory(port.strip())
+    slot_map: dict[str, int] = {h.serial: 0 for h in handles}
+    try:
+        for h in handles:
+            h.configure_for_chain_probe(expos_out=False)
+        time.sleep(0.065)
+        counts = {h.serial: h.proc_count() for h in handles}
+        max_cycle_s = max(
+            max(
+                float(h.config.effective_exposure_ms) / 1000.0,
+                (1.0 / float(h.config.estimated_fps)) if (h.config.estimated_fps and h.config.estimated_fps > 0) else 0.045,
+            )
+            for h in handles
+        )
+        wait_s = max(0.065, max_cycle_s + 0.030)
+
+        for slot in channels:
+            if slot not in range(1, 6):
+                continue
+            pico.start(
+                period_us=probe_period,
+                pulse_us=pulse,
+                total_pulses=1,
+                channels=[slot],
+                marker_us=0,
+            )
+            time.sleep(wait_s)
+            pico.ensure_idle(timeout=0.5)
+            after = {h.serial: h.proc_count() for h in handles}
+            for h in handles:
+                if after[h.serial] - counts[h.serial] >= 1 and slot_map[h.serial] == 0:
+                    slot_map[h.serial] = int(slot)
+            counts = after
+    finally:
+        try:
+            pico.close()
+        except Exception:
+            pass
+        for h in handles:
+            try:
+                h.stop_stream()
+            except Exception:
+                pass
+
+    detected = [(slot, h.serial) for h in handles if (slot := slot_map[h.serial]) in range(1, 6)]
+    detected.sort(key=lambda pair: (pair[0], pair[1]))
+    missing = [h.serial for h in handles if slot_map[h.serial] == 0]
+    parts = [f"GP{slot}→{ser}" for slot, ser in detected]
+    if not missing:
+        msg = f"Pico GP detected ({len(detected)}/{len(handles)}): {', '.join(parts)}"
+    elif detected:
+        msg = f"Pico GP detected ({len(detected)}/{len(handles)}): {', '.join(parts)} · Missing: {', '.join(missing)}"
+    else:
+        msg = f"No cameras responded to GP1–GP5 on {port.strip()}"
+    return slot_map, msg
+
+
 # ---------------------------------------------------------------------------
 # Unified Sync Controllers for the 4 Modes
 # ---------------------------------------------------------------------------

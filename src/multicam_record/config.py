@@ -39,8 +39,6 @@ _PERSISTED_CAM_FIELDS = (
     "roi_preset",
     "roi",
     "bits",
-    "black",
-    "white",
     "auto_exposure",
     "exposure_ms",
     "delay_ms",

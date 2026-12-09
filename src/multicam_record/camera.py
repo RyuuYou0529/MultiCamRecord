@@ -15,6 +15,7 @@ from .schema import (
     compute_single_auto_exposure_s,
     detect_roi_preset,
     ensure_unique_view_names,
+    normalize_camera_order_and_names,
     shutter_options_for_model,
     validate_hardware_roi,
 )
@@ -372,10 +373,11 @@ class PcoCameraHandle:
         self._trigger_cached = conf.get("trigger")
         self._base_io_initialized = True
 
-    def apply_initial_preset(self, fps: int = DEFAULT_FPS) -> CameraConfig:
-        """Configure newly discovered camera to 2x2 sum + 1024x1024 centered ROI + Auto Exposure."""
+    def prepare_default_preset(self, fps: int = DEFAULT_FPS) -> CameraConfig:
+        """Populate default 2x2 sum + 1024x1024 centered ROI target without redundant hardware writes."""
         _ensure_stopped(self.device)
         self._streaming = False
+        self.readback()
         desc = self.device.description
         bx = 2 if 2 in desc.get("binning horz vec", (1, 2)) else 1
         by = 2 if 2 in desc.get("binning vert vec", (1, 2)) else 1
@@ -391,6 +393,11 @@ class PcoCameraHandle:
             target_fps=clamp_fps(fps),
             pixel_rate=max(rates) if rates else 0,
         )
+        return self.config
+
+    def apply_initial_preset(self, fps: int = DEFAULT_FPS) -> CameraConfig:
+        """Configure newly discovered camera to 2x2 sum + 1024x1024 centered ROI + Auto Exposure."""
+        self.prepare_default_preset(fps=fps)
         return self.apply_config(self.config, sync_mode="daisy_chain", global_fps=fps)
 
     def readback(self, *, intrinsic_ceiling_fps: float | None = None) -> CameraConfig:
@@ -796,7 +803,7 @@ class PcoCameraHandle:
                 self.preview_mode = bool(preview)
                 return self.config
 
-    def configure_for_chain_probe(self) -> None:
+    def configure_for_chain_probe(self, *, expos_out: bool = True) -> None:
         with _SDK_CONFIG_LOCK, self._lock:
             _ensure_stopped(self.device)
             self._streaming = False
@@ -807,7 +814,7 @@ class PcoCameraHandle:
             _set_delay_exposure_seconds(self.device, delay_s=0.0, arm=False)
             self._applied_sig = None
             self.config = replace(self.config, effective_delay_ms=0.0)
-            self._set_hwio_cached(trig_in=True, expos_out=True)
+            self._set_hwio_cached(trig_in=True, expos_out=bool(expos_out))
             self.last_image_count = 0
             self.device.record(number_of_images=4, mode="ring buffer")
             self._streaming = True
@@ -943,8 +950,15 @@ class CameraPool:
         self.handles: dict[str, PcoCameraHandle] = {}
         self._scanner = scanner
 
-    def scan(self, profile=None) -> list[CameraConfig]:
+    def scan(
+        self,
+        profile=None,
+        *,
+        sync_mode: str | None = None,
+        configure_new: bool = True,
+    ) -> list[CameraConfig]:
         fps = profile.sync.fps if profile else DEFAULT_FPS
+        eff_mode = sync_mode or (profile.sync.mode if profile else "daisy_chain")
         with _SDK_CONFIG_LOCK:
             if self._scanner is not None:
                 fresh_handles = self._scanner(self.handles)
@@ -974,9 +988,14 @@ class CameraPool:
                     handle = PcoCameraHandle(dev)
                     if profile and serial in profile.cameras:
                         handle.readback()
-                    else:
+                    elif configure_new:
                         try:
                             handle.apply_initial_preset(fps=fps)
+                        except Exception:
+                            handle.readback()
+                    else:
+                        try:
+                            handle.prepare_default_preset(fps=fps)
                         except Exception:
                             handle.readback()
                     self.handles[serial] = handle
@@ -994,12 +1013,9 @@ class CameraPool:
                     handle.config = cfg
                 configs.append(cfg)
 
-            configs = ensure_unique_view_names(configs)
-            configs.sort(key=lambda c: (c.chain_order if c.chain_order > 0 else 9999, c.serial))
-            for idx, cfg in enumerate(configs, start=1):
-                cfg = replace(cfg, chain_order=idx)
+            configs = normalize_camera_order_and_names(configs, sync_mode=eff_mode)
+            for cfg in configs:
                 self.handles[cfg.serial].config = cfg
-                configs[idx - 1] = cfg
             return configs
 
     def apply_configs(

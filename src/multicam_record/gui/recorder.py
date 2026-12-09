@@ -37,11 +37,12 @@ from ..schema import (
     compute_shared_auto_exposure_s,
     compute_single_auto_exposure_s,
     ensure_unique_view_names,
+    normalize_camera_order_and_names,
     short_model_name,
     shutter_options_for_model,
     validate_hardware_roi,
 )
-from ..sync import MIN_PHASE_US, Pico, PicoRunner, detect_daisy_chain, period_from_fps
+from ..sync import MIN_PHASE_US, Pico, PicoRunner, detect_daisy_chain, detect_pico_gp_slots, period_from_fps
 
 
 def _set_text(label: W.QLabel, text: str) -> None:
@@ -252,8 +253,10 @@ class RecorderWindow(W.QMainWindow):
         *,
         camera_pool: CameraPool | None = None,
         debug_override: bool = False,
+        pico_factory=Pico,
     ):
         super().__init__()
+        self._pico_factory = pico_factory
         self.setWindowTitle("MultiCam · Recorder")
         self.resize(1240, 830)
 
@@ -286,11 +289,12 @@ class RecorderWindow(W.QMainWindow):
         self._next_free_check = 0.0
         self._reported_engine: object | None = None
         self._chain_topology_msg: str = ""
+        self._auto_contrast_pending: set[str] = set()
 
         self._build_ui()
         self.bg_finished.connect(self._on_bg_finished)
         self._load_global_settings_into_ui()
-        self.scan_cameras()
+        _set_text(self.status_line, "Select sync mode, then click Scan & Init")
 
         self.timer = C.QTimer(self, interval=35)
         self.timer.timeout.connect(self._tick)
@@ -313,7 +317,7 @@ class RecorderWindow(W.QMainWindow):
         bar.setSpacing(8)
         root.addLayout(bar)
 
-        self.btn_scan = button("Scan", self.scan_cameras)
+        self.btn_scan = button("Scan & Init", self.scan_cameras, object_name="primary")
         self.btn_import = button("Import", self.import_profile)
         self.btn_export = button("Export", self.export_profile)
         self.btn_inspector = button("Inspector", self.open_inspector)
@@ -616,8 +620,10 @@ class RecorderWindow(W.QMainWindow):
         self.sp_gpio_slot = spin(0, 5, 0)
         self.sp_gpio_slot.setSpecialValueText("Unassigned")
         self.sp_gpio_slot.valueChanged.connect(self._on_gpio_slot_changed)
+        self.btn_detect_gpio = button("Detect GP", self.detect_pico_slots, object_name="primary")
         self.btn_auto_gpio = button("Auto GP1–GP5", self.auto_assign_pico_slots)
         slot_row.addWidget(self.sp_gpio_slot, 1)
+        slot_row.addWidget(self.btn_detect_gpio)
         slot_row.addWidget(self.btn_auto_gpio)
         self.lbl_pico_bindings = W.QLabel("")
         self.lbl_pico_bindings.setWordWrap(True)
@@ -870,20 +876,39 @@ class RecorderWindow(W.QMainWindow):
     # Camera Discovery & Roster Management
     # ------------------------------------------------------------------
 
+    def _sync_configs_to_pool(self, configs: list[CameraConfig]) -> list[CameraConfig]:
+        out = normalize_camera_order_and_names(configs, sync_mode=self.current_mode)
+        for cfg in out:
+            if cfg.serial in self.pool.handles:
+                self.pool.handles[cfg.serial].config = cfg
+        return out
+
+    def _sync_gpio_checks_from_slots(self, configs: list[CameraConfig]) -> None:
+        assigned = {c.gpio_slot for c in configs if c.active and c.gpio_slot in range(1, 6)}
+        if not assigned:
+            return
+        for idx, chk in enumerate(self.gpio_checks, start=1):
+            with C.QSignalBlocker(chk):
+                chk.setChecked(idx in assigned)
+
     def scan_cameras(self) -> None:
         if self.busy_task or (self.engine and self.engine.active):
             return
         self.refresh_serial_ports()
         self.busy_task = True
-        _set_text(self.status_line, "Scanning cameras...")
-        W.QApplication.processEvents()
         mode = self.current_mode
         fps = clamp_fps(self.top_fps.value())
+        pico_port = self.cb_port.currentText().strip()
+        pulse_us = int(self.sp_pulse_us.value())
+        pico_factory = self._pico_factory
+        _set_text(self.status_line, f"Scanning & initializing ({self.mode_combo.currentText()})...")
+        W.QApplication.processEvents()
 
         def worker():
             try:
-                found = self.pool.scan(self.profile)
+                found = self.pool.scan(self.profile, sync_mode=mode, configure_new=False)
                 chain_info = None
+                pico_probe_msg = ""
                 if found:
                     if mode == "daisy_chain" and len(found) >= 2:
                         try:
@@ -894,15 +919,41 @@ class RecorderWindow(W.QMainWindow):
                             for idx, cfg in enumerate(found, start=1):
                                 updated = replace(cfg, chain_order=idx)
                                 found[idx - 1] = updated
+                            found = normalize_camera_order_and_names(found, sync_mode=mode)
+                            for cfg in found:
                                 if cfg.serial in self.pool.handles:
-                                    self.pool.handles[cfg.serial].config = updated
+                                    self.pool.handles[cfg.serial].config = cfg
                             chain_info = (ordered, groups, msg)
                         except Exception as probe_exc:
                             DIAG.warn("sync", f"Auto daisy-chain probe skipped on scan: {probe_exc}")
+                    elif mode == "pico" and pico_port:
+                        try:
+                            handles = self.pool.get_handles(found)
+                            slot_map, pico_probe_msg = detect_pico_gp_slots(
+                                handles,
+                                pico_port,
+                                pulse_us=pulse_us,
+                                pico_factory=pico_factory,
+                            )
+                            if any(v in range(1, 6) for v in slot_map.values()):
+                                found = [
+                                    replace(c, gpio_slot=slot_map.get(c.serial, 0))
+                                    for c in found
+                                ]
+                                found = normalize_camera_order_and_names(found, sync_mode="pico")
+                                for cfg in found:
+                                    if cfg.serial in self.pool.handles:
+                                        self.pool.handles[cfg.serial].config = cfg
+                        except Exception as probe_exc:
+                            DIAG.warn("pico", f"Auto Pico GP probe skipped on scan: {probe_exc}")
                     found = self.pool.apply_configs(found, sync_mode=mode, global_fps=fps)
-                self.bg_finished.emit("scan", (found, chain_info), "")
+                    found = normalize_camera_order_and_names(found, sync_mode=mode)
+                    for cfg in found:
+                        if cfg.serial in self.pool.handles:
+                            self.pool.handles[cfg.serial].config = cfg
+                self.bg_finished.emit("scan", (found, chain_info, pico_probe_msg), "")
             except Exception as exc:
-                self.bg_finished.emit("scan", ([], None), str(exc))
+                self.bg_finished.emit("scan", ([], None, ""), str(exc))
 
         Thread(target=worker, daemon=True).start()
 
@@ -1263,11 +1314,15 @@ class RecorderWindow(W.QMainWindow):
         if self.current_mode in self._sync_pages:
             self.sync_stack.setCurrentWidget(self._sync_pages[self.current_mode])
         self._refresh_mode_visibility()
+        if self.configs:
+            self.configs = self._sync_configs_to_pool(self.configs)
         self._rebuild_roster(self.current_cfg.serial if self.current_cfg else None)
         self._persist()
         targets = self.active_configs()
         if self.current_mode == "daisy_chain" and len(self.configs) >= 2:
             self.auto_detect_daisy_chain(interactive=False)
+        elif self.current_mode == "pico" and self.configs and self.cb_port.currentText().strip():
+            self.detect_pico_slots(interactive=False)
         elif targets:
             self._apply_hardware_live_or_idle(targets, f"Switching to {self.mode_combo.currentText()}...")
 
@@ -1343,14 +1398,72 @@ class RecorderWindow(W.QMainWindow):
         for i, c in enumerate(self.configs):
             if c.serial == serial:
                 self.configs[i] = replace(c, gpio_slot=int(slot))
-                if serial in self.pool.handles:
-                    self.pool.handles[serial].config = self.configs[i]
                 break
         if slot in range(1, 6):
             with C.QSignalBlocker(self.gpio_checks[slot - 1]):
                 self.gpio_checks[slot - 1].setChecked(True)
+        self.configs = self._sync_configs_to_pool(self.configs)
         self._rebuild_roster(serial)
         self._persist()
+
+    def detect_pico_slots(self, _checked: bool = False, *, interactive: bool = True) -> None:
+        if self.busy_task or self.is_recording or not self.configs:
+            return
+        if self.pico_runner and self.pico_runner.active:
+            if interactive:
+                self.statusBar().showMessage("Stop bench pulses before probing GP1–GP5", 4000)
+            return
+        port = self.cb_port.currentText().strip()
+        if not port:
+            if interactive:
+                self.statusBar().showMessage("Select a Pico serial port first", 4000)
+            return
+        was_live = bool(self.engine and self.engine.active and self.engine.preview)
+        eng_to_stop = self.engine if was_live else None
+        if eng_to_stop is not None:
+            eng_to_stop.stop()
+        self._resume_live = self._resume_live or was_live
+        snapshot = list(self.configs)
+        handles = self.pool.get_handles(snapshot)
+        mode = self.current_mode
+        fps = clamp_fps(self.top_fps.value())
+        pulse_us = int(self.sp_pulse_us.value())
+        pico_factory = self._pico_factory
+        self.busy_task = True
+        _set_text(
+            self.status_line,
+            "Probing Pico GP1–GP5..." if interactive else "Switching to External & probing Pico GP1–GP5...",
+        )
+
+        def worker():
+            try:
+                if eng_to_stop is not None and eng_to_stop.thread is not None:
+                    eng_to_stop.thread.join(timeout=8.0)
+                    eng_to_stop.thread = None
+                slot_map, msg = detect_pico_gp_slots(
+                    handles,
+                    port,
+                    pulse_us=pulse_us,
+                    pico_factory=pico_factory,
+                )
+                reordered = list(snapshot)
+                if any(v in range(1, 6) for v in slot_map.values()):
+                    reordered = [replace(c, gpio_slot=slot_map.get(c.serial, 0)) for c in reordered]
+                reordered = normalize_camera_order_and_names(reordered, sync_mode="pico")
+                for cfg in reordered:
+                    if cfg.serial in self.pool.handles:
+                        self.pool.handles[cfg.serial].config = cfg
+                active = [c for c in reordered if c.active]
+                applied = (
+                    self.pool.apply_configs(active, sync_mode=mode, global_fps=fps)
+                    if active
+                    else []
+                )
+                self.bg_finished.emit("pico_gp", (slot_map, msg, applied, interactive), "")
+            except Exception as exc:
+                self.bg_finished.emit("pico_gp", interactive, str(exc))
+
+        Thread(target=worker, daemon=True).start()
 
     def auto_detect_daisy_chain(self, _checked: bool = False, *, interactive: bool = True) -> None:
         if self.busy_task or self.is_recording or not self.configs:
@@ -1464,6 +1577,7 @@ class RecorderWindow(W.QMainWindow):
                 self.configs[idx] = replace(cfg, gpio_slot=0)
                 if cfg.serial in self.pool.handles:
                     self.pool.handles[cfg.serial].config = self.configs[idx]
+        self.configs = self._sync_configs_to_pool(self.configs)
         with C.QSignalBlocker(self):
             for idx, chk in enumerate(self.gpio_checks, start=1):
                 with C.QSignalBlocker(chk):
@@ -1708,7 +1822,13 @@ class RecorderWindow(W.QMainWindow):
         try:
             handles = self.pool.get_handles(active)
             rec_cfg = self.profile.recording if record else None
-            self.engine = AcquisitionEngine(handles, self.profile.sync, rec_cfg)
+            self.engine = AcquisitionEngine(
+                handles,
+                self.profile.sync,
+                rec_cfg,
+                pico_factory=self._pico_factory,
+            )
+            self._auto_contrast_pending = set() if record else {c.serial for c in active}
             self._rate_stamp, self._rate_bytes, self._write_rate = time.monotonic(), 0, 0.0
             if record:
                 self.btn_record.setText("Starting...")
@@ -1754,6 +1874,7 @@ class RecorderWindow(W.QMainWindow):
     def stop_clicked(self) -> None:
         self.pending_record = False
         self._resume_live = False
+        self._auto_contrast_pending.clear()
         if self.engine and self.engine.active:
             self.btn_stop.setText("Stopping...")
             self.btn_stop.setEnabled(False)
@@ -1773,9 +1894,17 @@ class RecorderWindow(W.QMainWindow):
     def _on_bg_finished(self, kind: str, payload: object, error: str) -> None:
         self.busy_task = False
         if kind == "scan":
-            found_list, chain_info = payload if isinstance(payload, tuple) else (payload, None)
-            self.configs = list(found_list or [])
+            if isinstance(payload, tuple) and len(payload) == 3:
+                found_list, chain_info, pico_probe_msg = payload
+            elif isinstance(payload, tuple):
+                found_list, chain_info = payload
+                pico_probe_msg = ""
+            else:
+                found_list, chain_info, pico_probe_msg = payload, None, ""
+            self.configs = self._sync_configs_to_pool(list(found_list or []))
             self._chain_topology_msg = chain_info[2] if chain_info is not None else ""
+            if self.current_mode == "pico":
+                self._sync_gpio_checks_from_slots(self.configs)
             self._rebuild_roster()
             self._persist()
             if error:
@@ -1791,6 +1920,9 @@ class RecorderWindow(W.QMainWindow):
                     ordered, groups, msg = chain_info
                     DIAG.info("sync", f"Daisy chain auto-detected on scan: {msg}", ordered=ordered, groups=len(groups))
                     _set_text(self.status_line, f"{len(self.configs)} camera(s) online · {msg}")
+                elif pico_probe_msg:
+                    DIAG.info("pico", f"Pico GP auto-detected on scan: {pico_probe_msg}")
+                    _set_text(self.status_line, f"{len(self.configs)} camera(s) online · {pico_probe_msg}")
                 else:
                     _set_text(self.status_line, f"{len(self.configs)} camera(s) online")
             return
@@ -1816,18 +1948,47 @@ class RecorderWindow(W.QMainWindow):
             else:
                 _set_text(self.status_line, f"GP6 marker failed: {error}")
                 _set_text(self.lbl_pico_state, f"Error: {error}")
+        elif kind == "pico_gp":
+            if not error and isinstance(payload, tuple):
+                slot_map, msg, applied, interactive = payload
+                applied_by_ser = {c.serial: c for c in (applied or [])}
+                has_any = any(v in range(1, 6) for v in slot_map.values())
+                updated_list = []
+                for c in self.configs:
+                    base = applied_by_ser.get(c.serial, c)
+                    if has_any:
+                        base = replace(base, gpio_slot=slot_map.get(c.serial, 0))
+                    updated_list.append(base)
+                self.configs = self._sync_configs_to_pool(updated_list)
+                self._sync_gpio_checks_from_slots(self.configs)
+                self._rebuild_roster(self.current_cfg.serial if self.current_cfg else None)
+                self._persist()
+                DIAG.info(
+                    "pico",
+                    f"Pico GP {'detected' if interactive else 'auto-detected'}: {msg}",
+                    bindings={c.view_name: f"GP{c.gpio_slot}" for c in self.configs if c.gpio_slot in range(1, 6)},
+                )
+                _set_text(self.status_line, msg)
+                missing = [c.serial for c in self.configs if slot_map.get(c.serial, 0) == 0]
+                if interactive and missing:
+                    W.QMessageBox.information(self, "Pico GP Binding", msg)
+            else:
+                interactive = bool(payload) if isinstance(payload, bool) else True
+                DIAG.error("pico", f"Pico GP probe failed: {error}")
+                _set_text(self.status_line, f"GP probe failed: {error}")
+                if interactive:
+                    W.QMessageBox.warning(self, "Pico GP Probe Failed", error)
         elif kind == "chain":
             if not error and isinstance(payload, tuple):
                 ordered, chains, msg, applied, interactive = payload
                 rank = {ser: i for i, ser in enumerate(ordered, start=1)}
                 applied_by_ser = {c.serial: c for c in (applied or [])}
                 self.configs.sort(key=lambda c: rank.get(c.serial, 9999))
+                updated_list = []
                 for idx, c in enumerate(self.configs, start=1):
                     base = applied_by_ser.get(c.serial, c)
-                    updated = replace(base, chain_order=idx)
-                    self.configs[idx - 1] = updated
-                    if c.serial in self.pool.handles:
-                        self.pool.handles[c.serial].config = updated
+                    updated_list.append(replace(base, chain_order=idx))
+                self.configs = self._sync_configs_to_pool(updated_list)
                 self._chain_topology_msg = msg
                 self._rebuild_roster(self.current_cfg.serial if self.current_cfg else None)
                 self._persist()
@@ -1948,6 +2109,7 @@ class RecorderWindow(W.QMainWindow):
         self.chk_marker.setEnabled(can_configure)
         self.sp_marker_us.setEnabled(can_configure and self.chk_marker.isChecked())
         self.btn_marker_test.setEnabled(idle and not standalone_pico)
+        self.btn_detect_gpio.setEnabled(can_configure and bool(self.configs) and not standalone_pico)
         self.btn_auto_gpio.setEnabled(can_configure and bool(self.configs))
         self.ed_view_name.setEnabled(can_configure and has_cam)
         self.sp_cam_fps.setEnabled(can_configure and has_cam and self.current_mode == "independent")
@@ -2045,6 +2207,26 @@ class RecorderWindow(W.QMainWindow):
                 f"{r.state}: {r.error}" if r.error else f"{r.state} · {r.sent:,} pulses",
             )
 
+        # One-shot auto-contrast (black/white only; gamma untouched) for every active camera on Live start
+        if running and eng.preview and self._auto_contrast_pending:
+            cur_serial = self.current_cfg.serial if self.current_cfg else None
+            for i, cfg in enumerate(self.configs):
+                if cfg.serial not in self._auto_contrast_pending:
+                    continue
+                raw = eng.latest.get(cfg.view_name)
+                if raw is None:
+                    continue
+                stats = sample_histogram(raw)
+                new_b, new_w = int(stats["auto_black"]), int(stats["auto_white"])
+                updated = replace(cfg, black=new_b, white=new_w)
+                self.configs[i] = updated
+                if cfg.serial in self.pool.handles:
+                    self.pool.handles[cfg.serial].config = updated
+                self._auto_contrast_pending.discard(cfg.serial)
+                if cfg.serial == cur_serial:
+                    self.level_controls.set_values(new_b, new_w, updated.gamma)
+            active = self.active_configs()
+
         shown = list(active)
         cur = self.current_cfg
         if self.view_mode.currentData() == "single" and shown:
@@ -2057,7 +2239,12 @@ class RecorderWindow(W.QMainWindow):
 
         for c in shown:
             short_m = short_model_name(c.model)
-            prefix = f"#{c.chain_order} " if self.current_mode == "daisy_chain" else ""
+            if self.current_mode == "daisy_chain":
+                prefix = f"#{c.chain_order} "
+            elif self.current_mode == "pico" and c.gpio_slot in range(1, 6):
+                prefix = f"[GP{c.gpio_slot}] "
+            else:
+                prefix = ""
             title = f"{prefix}{c.view_name}  ·  {short_m}"
             fps_val = eng.live_fps.get(c.view_name, 0.0) if eng else 0.0
             drop_val = eng.dropped.get(c.view_name, 0) if eng else 0
