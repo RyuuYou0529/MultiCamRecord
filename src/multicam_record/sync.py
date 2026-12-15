@@ -1004,11 +1004,13 @@ class PicoSyncController:
         self._lock = Lock()
         self._last_hw_ns: dict[str, int] = {}
         self._last_assigned: dict[str, int] = {}
+        self._started = False
         self._stopped = False
         self._telemetry: dict = {}
 
     def prepare(self, handles, preview: bool) -> None:
         self._preview = bool(preview)
+        self._started = False
         self._stopped = False
         self._last_hw_ns.clear()
         self._last_assigned.clear()
@@ -1076,6 +1078,7 @@ class PicoSyncController:
                     self.active_slots,
                     marker_us=marker_us,
                 )
+                self._started = True
                 start_ns = time.monotonic_ns()
                 self._telemetry["start_host_monotonic_ns"] = start_ns
                 self._telemetry["target_pulses"] = int(target_pulses)
@@ -1119,7 +1122,7 @@ class PicoSyncController:
 
     def status(self) -> tuple[bool, int, dict[str, int]]:
         with self._lock:
-            if self._pico is None:
+            if self._pico is None or not self._started:
                 return True, 0, {}
             idle, sent = self._pico.status()
             return idle, sent, {}
@@ -1157,8 +1160,8 @@ class PicoSyncController:
 
     def stop_clock(self) -> int:
         with self._lock:
-            if self._pico is None:
-                return int(self._telemetry.get("sent", 0))
+            if self._pico is None or not self._started:
+                return 0
             if self._stopped:
                 return int(self._telemetry.get("sent", 0))
             sent = self._pico.ensure_idle(timeout=2.0)

@@ -829,15 +829,30 @@ class PcoCameraHandle:
                 self._fifo_stream = False
                 self.device.record(number_of_images=4, mode="ring buffer")
             else:
-                try:
-                    self._fifo_stream = True
-                    self.device.record(number_of_images=16, mode="fifo")
-                except Exception as exc:
-                    if "80153004" not in str(exc).lower():
+                fifo_ok = False
+                last_exc = None
+                for depth in (128, 64, 32, 16):
+                    try:
+                        self._fifo_stream = True
+                        self.device.record(number_of_images=depth, mode="fifo")
+                        fifo_ok = True
+                        DIAG.debug(
+                            "camera",
+                            f"Started FIFO stream on {self.config.view_name} ({self.serial})",
+                            fifo_frames=depth,
+                        )
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        if "80153004" in str(exc).lower():
+                            break
+                        _ensure_stopped(self.device)
+                if not fifo_ok:
+                    if last_exc is not None and "80153004" not in str(last_exc).lower():
                         self._fifo_stream = False
-                        raise
+                        raise last_exc
                     self._fifo_stream = False
-                    self.device.record(number_of_images=32, mode="ring buffer")
+                    self.device.record(number_of_images=64, mode="ring buffer")
             self._streaming = True
 
     def halt_acquisition(self) -> None:

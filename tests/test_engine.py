@@ -611,6 +611,24 @@ class EngineAndSyncTests(unittest.TestCase):
         self.assertEqual([c.serial for c in applied], ["61001654"])
         self.assertNotIn("61002364", pool.handles)
 
+        # Recording start_stream allocates 128-frame FIFO and falls back cleanly on memory/driver rejection
+        fifo_cam = _MockCamera("61006017", "pco.edge 4.2m LT")
+        tried_depths = []
+        orig_record = fifo_cam.record
+
+        def _cap_64(number_of_images=4, mode="ring buffer"):
+            tried_depths.append((number_of_images, mode))
+            if mode == "fifo" and number_of_images > 64:
+                raise RuntimeError("Out of buffer memory")
+            return orig_record(number_of_images=number_of_images, mode=mode)
+
+        fifo_cam.record = _cap_64
+        h_fifo = PcoCameraHandle(fifo_cam)
+        h_fifo.start_stream(preview=False)
+        self.assertTrue(h_fifo._fifo_stream)
+        self.assertEqual(tried_depths, [(128, "fifo"), (64, "fifo")])
+        h_fifo.stop_stream()
+
 
 if __name__ == "__main__":
     unittest.main()

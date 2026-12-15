@@ -342,6 +342,10 @@ class AcquisitionEngine:
                             )
                         )
 
+            if not self._clock_started:
+                self.state = "Stopped"
+                return
+
             self.origin_ns = time.monotonic_ns()
             self.last_frame_ns = self.origin_ns
             for h in self.handles:

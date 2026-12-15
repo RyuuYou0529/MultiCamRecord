@@ -92,6 +92,7 @@ class SessionWriter:
         self.groups = {}
         self.arrays = {}
         self.counts = {}
+        self._time_bufs = {}
         codecs = [zarr.codecs.ZstdCodec(level=1)] if use_compress else []
 
         for cfg in configs:
@@ -99,6 +100,7 @@ class SessionWriter:
             group = cameras.create_group(name)
             self.groups[name] = group
             self.counts[name] = 0
+            self._time_bufs[name] = {field: [] for field in TIME_FIELDS}
             meta = asdict(cfg)
             meta.pop("capabilities", None)
             meta["binning"] = list(cfg.binning)
@@ -147,12 +149,10 @@ class SessionWriter:
         if end > capacity:
             grown = max(end, capacity * 2, ((end + self.shard_frames - 1) // self.shard_frames) * self.shard_frames)
             arrays["frames"].resize((grown, h, w))
-            for field in TIME_FIELDS:
-                arrays[field].resize((grown,))
         arrays["frames"][start:end] = np.stack([f.pixels for f in frames])
+        tbuf = self._time_bufs[name]
         for field, f_dtype in TIME_FIELD_DTYPES.items():
-            arrays[field][start:end] = np.asarray([getattr(f, field) for f in frames], dtype=f_dtype)
-        self.groups[name].attrs["committed"] = end
+            tbuf[field].append(np.asarray([getattr(f, field) for f in frames], dtype=f_dtype))
         self.counts[name] = end
 
     def finish(
@@ -171,9 +171,13 @@ class SessionWriter:
             _, h, w = arrays["frames"].shape
             if arrays["frames"].shape[0] != end:
                 arrays["frames"].resize((end, h, w))
-            for field in TIME_FIELDS:
+            tbuf = self._time_bufs.get(name, {})
+            for field, f_dtype in TIME_FIELD_DTYPES.items():
                 if arrays[field].shape[0] != end:
                     arrays[field].resize((end,))
+                parts = tbuf.get(field) or []
+                if end > 0 and parts:
+                    arrays[field][:end] = np.concatenate(parts)
             self.groups[name].attrs["committed"] = end
 
         attrs = dict(
