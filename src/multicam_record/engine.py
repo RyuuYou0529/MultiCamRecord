@@ -38,12 +38,19 @@ class FrameBuffer(Queue):
         return entry
 
 
-def build_session_path(folder: str | Path, prefix: str = "") -> Path:
+def build_session_path(
+    folder: str | Path,
+    prefix: str = "",
+    *,
+    check_exists: bool = True,
+) -> Path:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     clean = re.sub(r"[^\w\-]+", "_", (prefix or "").strip()).strip("_")
     base = f"{clean}_{stamp}" if clean else stamp
     root = Path(folder)
     candidate = root / f"{base}.zarr"
+    if not check_exists:
+        return candidate
     idx = 2
     while candidate.exists():
         candidate = root / f"{base}_{idx}.zarr"

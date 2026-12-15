@@ -67,7 +67,8 @@ def style(app: W.QApplication) -> None:
         }
         QLabel#modePill[runState="record"] {
             background: #dc2626; color: white; border-radius: 4px;
-            padding: 3px 12px; min-width: 96px; font-weight: 700; font-size: 12px;
+            padding: 3px 12px; min-width: 108px; font-weight: 700; font-size: 12px;
+            font-family: "Consolas", "Cascadia Mono", monospace;
         }
         QLabel#modePill[runState="busy"] {
             background: #d97706; color: white; border-radius: 4px;

@@ -287,6 +287,7 @@ class RecorderWindow(W.QMainWindow):
         self._log_ui_seq = 0
         self._disk_free_gib: float | None = None
         self._next_free_check = 0.0
+        self._free_check_busy = False
         self._reported_engine: object | None = None
         self._chain_topology_msg: str = ""
         self._auto_contrast_pending: set[str] = set()
@@ -2061,6 +2062,7 @@ class RecorderWindow(W.QMainWindow):
         sample_path = build_session_path(
             self.ed_folder.text().strip() or str(DEFAULT_WORKSPACE_DIR),
             self.ed_prefix.text().strip(),
+            check_exists=False,
         )
         _set_text(self.lbl_next_path, str(sample_path))
 
@@ -2290,9 +2292,18 @@ class RecorderWindow(W.QMainWindow):
             self._write_rate = (written - self._rate_bytes) / max(1e-3, now - self._rate_stamp)
             self._rate_stamp, self._rate_bytes = now, written
 
-        if now >= self._next_free_check:
+        if now >= self._next_free_check and not self._free_check_busy:
             self._next_free_check = now + 5.0
-            self._disk_free_gib = disk_free_gib(self.ed_folder.text().strip() or DEFAULT_WORKSPACE_DIR)
+            self._free_check_busy = True
+            target_dir = self.ed_folder.text().strip() or DEFAULT_WORKSPACE_DIR
+
+            def _probe_free():
+                try:
+                    self._disk_free_gib = disk_free_gib(target_dir)
+                finally:
+                    self._free_check_busy = False
+
+            Thread(target=_probe_free, daemon=True).start()
 
         mode_label = self.mode_combo.currentText()
         rate_suffix = "" if self.current_mode == "independent" else f" @ {self.top_fps.value()} Hz"
