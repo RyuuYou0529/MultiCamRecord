@@ -8,7 +8,8 @@ import io
 import json
 import os
 from pathlib import Path
-from threading import Event, Lock
+from queue import Empty, Queue
+from threading import Event, Lock, Thread
 import time
 
 import numpy as np
@@ -88,8 +89,8 @@ EXPORT_CODECS: dict[str, dict] = {
 EXPORT_PRESETS: tuple[str, ...] = ("ultrafast", "veryfast", "fast", "medium", "slow")
 
 _HW_ENCODER_CANDIDATES: dict[str, tuple[str, ...]] = {
-    "h265": ("hevc_nvenc", "hevc_qsv", "hevc_videotoolbox", "hevc_mf"),
-    "h264": ("h264_nvenc", "h264_qsv", "h264_videotoolbox", "h264_mf"),
+    "h265": ("hevc_nvenc", "hevc_qsv", "hevc_videotoolbox", "hevc_amf"),
+    "h264": ("h264_nvenc", "h264_qsv", "h264_videotoolbox", "h264_amf"),
 }
 
 _NVENC_PRESET_MAP: dict[str, str] = {
@@ -101,21 +102,24 @@ _NVENC_PRESET_MAP: dict[str, str] = {
 }
 
 
+def _hw_pix_fmt(hw_codec: str) -> str:
+    if hw_codec.endswith(("_qsv", "_nvenc", "_amf")):
+        return "nv12"
+    return "yuv420p"
+
+
 def _hw_encoder_options(hw_codec: str, crf_val: int, preset_val: str) -> dict[str, str]:
     if hw_codec.endswith("_nvenc"):
         return {
             "rc": "vbr",
             "cq": str(crf_val),
-            "preset": _NVENC_PRESET_MAP.get(preset_val, "p3"),
+            "preset": _NVENC_PRESET_MAP.get(preset_val, "p2"),
         }
     if hw_codec.endswith("_qsv"):
         return {
             "global_quality": str(max(1, crf_val)),
-            "preset": preset_val if preset_val in ("veryfast", "fast", "medium", "slow") else "fast",
+            "preset": preset_val if preset_val in ("veryfast", "fast", "medium", "slow") else "veryfast",
         }
-    if hw_codec.endswith("_mf"):
-        q = max(1, min(100, round(100 - crf_val * 1.6)))
-        return {"rate_control": "quality", "quality": str(q)}
     return {}
 
 
@@ -129,17 +133,19 @@ def detect_hw_encoder(codec_key: str) -> str | None:
         import av
     except Exception:
         return None
-    test_yuv = np.full((128 * 3 // 2, 128), 128, dtype=np.uint8)
+    # Use 256x256 (satisfies hevc_nvenc >= 145px min) and native HW pix_fmt (nv12 for QSV/NVENC/AMF)
+    test_buf = np.full((256 * 3 // 2, 256), 128, dtype=np.uint8)
     for hw_name in candidates:
+        pfmt = _hw_pix_fmt(hw_name)
         try:
             buf = io.BytesIO()
             with av.open(buf, "w", format="mp4") as movie:
                 stream = movie.add_stream(hw_name, rate=24)
-                stream.width = 128
-                stream.height = 128
-                stream.pix_fmt = "yuv420p"
-                stream.options = _hw_encoder_options(hw_name, 20, "fast")
-                frame = av.VideoFrame.from_ndarray(test_yuv, format="yuv420p")
+                stream.width = 256
+                stream.height = 256
+                stream.pix_fmt = pfmt
+                stream.options = _hw_encoder_options(hw_name, 20, "veryfast")
+                frame = av.VideoFrame.from_ndarray(test_buf, format=pfmt)
                 packets = list(stream.encode(frame))
                 packets.extend(stream.encode())
                 for pkt in packets:
@@ -149,6 +155,94 @@ def detect_hw_encoder(codec_key: str) -> str | None:
         except Exception:
             continue
     return None
+
+
+def _iter_prefetched_frames(
+    arr,
+    indices: list[int | None],
+    *,
+    shard_len: int,
+    chunk_len: int,
+    max_batch_frames: int,
+    abort_event: Event,
+):
+    """Overlap Zarr/NAS shard reads with GPU/CPU encoding using a 1-shard read-ahead queue."""
+    if len(indices) <= chunk_len * 2:
+        yield from _iter_batched_frames(
+            arr,
+            indices,
+            shard_len=shard_len,
+            chunk_len=chunk_len,
+            max_batch_frames=max_batch_frames,
+            abort_event=abort_event,
+        )
+        return
+
+    q: Queue = Queue(maxsize=1)
+    local_stop = Event()
+
+    def _producer() -> None:
+        batch: list[tuple[int, np.ndarray | None]] = []
+        try:
+            for item in _iter_batched_frames(
+                arr,
+                indices,
+                shard_len=shard_len,
+                chunk_len=chunk_len,
+                max_batch_frames=max_batch_frames,
+                abort_event=abort_event,
+            ):
+                if local_stop.is_set() or abort_event.is_set():
+                    return
+                batch.append(item)
+                if len(batch) >= max_batch_frames:
+                    while not (local_stop.is_set() or abort_event.is_set()):
+                        try:
+                            q.put(("batch", batch), timeout=0.1)
+                            batch = []
+                            break
+                        except Exception:
+                            continue
+            if batch and not (local_stop.is_set() or abort_event.is_set()):
+                while not (local_stop.is_set() or abort_event.is_set()):
+                    try:
+                        q.put(("batch", batch), timeout=0.1)
+                        break
+                    except Exception:
+                        continue
+            q.put(("done", None))
+        except Exception as exc:
+            try:
+                q.put(("error", exc), timeout=0.5)
+            except Exception:
+                pass
+
+    t = Thread(target=_producer, name="mc-export-read", daemon=True)
+    t.start()
+    try:
+        while True:
+            if abort_event.is_set():
+                raise ExportCancelled("Export cancelled")
+            try:
+                kind, payload = q.get(timeout=0.1)
+            except Empty:
+                continue
+            if kind == "done":
+                break
+            if kind == "error":
+                raise payload
+            for item in payload:
+                if abort_event.is_set():
+                    raise ExportCancelled("Export cancelled")
+                yield item
+    finally:
+        local_stop.set()
+        while True:
+            try:
+                q.get_nowait()
+            except Empty:
+                break
+        t.join(timeout=2.0)
 
 
 def _iter_batched_frames(
@@ -850,7 +944,7 @@ class Inspector:
             supported_fmts = {vf.name for vf in (video.codec_context.codec.video_formats or ())}
 
             if use_hw:
-                pix_fmt = "yuv420p"
+                pix_fmt = _hw_pix_fmt(enc_name)
                 out_dtype = np.uint8
                 use_native_raw = False
                 opts = _hw_encoder_options(enc_name, crf_val, preset_val)
@@ -906,7 +1000,7 @@ class Inspector:
                 }
                 video.codec_context.thread_count = per_stream_threads
 
-            pad_even = pix_fmt == "yuv420p"
+            pad_even = pix_fmt in ("yuv420p", "nv12")
             out_w = w + (w % 2 if pad_even else 0)
             out_h = h + (h % 2 if pad_even else 0)
             video.width = out_w
@@ -969,7 +1063,7 @@ class Inspector:
                         chosen_out_h = out_h
 
                         need_pad = (out_h != h) or (out_w != w)
-                        direct_yuv = pix_fmt == "yuv420p"
+                        direct_yuv = pix_fmt in ("yuv420p", "nv12")
                         if direct_yuv:
                             yuv_buf = np.full((out_h * 3 // 2, out_w), 128, dtype=np.uint8)
                             if need_pad:
@@ -977,7 +1071,7 @@ class Inspector:
                         else:
                             blank = np.zeros((out_h, out_w), dtype=out_dtype)
 
-                        for i, raw in _iter_batched_frames(
+                        for i, raw in _iter_prefetched_frames(
                             arr,
                             indices,
                             shard_len=shard_len,
@@ -993,7 +1087,7 @@ class Inspector:
                                     yuv_buf[:h, :w] = 0
                                 else:
                                     yuv_buf[:h, :w] = display_gray8(raw, black, white, gamma)
-                                vf = av.VideoFrame.from_ndarray(yuv_buf, format="yuv420p")
+                                vf = av.VideoFrame.from_ndarray(yuv_buf, format=pix_fmt)
                             else:
                                 if raw is None:
                                     frame_arr = blank

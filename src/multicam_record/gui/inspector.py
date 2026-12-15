@@ -378,7 +378,8 @@ class ExportVideoDialog(W.QDialog):
         self.cb_fps_mode.addItem("Keep Original FPS (step× timelapse)", "original")
 
         n_cams_max = max(1, len(data.session.names))
-        self.sp_parallel = spin(1, n_cams_max, n_cams_max)
+        default_par = min(n_cams_max, 2) if detect_hw_encoder("h265") else n_cams_max
+        self.sp_parallel = spin(1, n_cams_max, default_par)
         self.sp_parallel.setToolTip("Number of camera videos to encode concurrently")
         self.chk_hw = W.QCheckBox("Use GPU hardware encoder (if available)")
         self.chk_hw.setChecked(True)
