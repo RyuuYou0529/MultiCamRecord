@@ -629,6 +629,51 @@ class EngineAndSyncTests(unittest.TestCase):
         self.assertEqual(tried_depths, [(128, "fifo"), (64, "fifo")])
         h_fifo.stop_stream()
 
+    def test_8bit_buffer_accounting_and_trimmed_writer_finish(self):
+        d1 = _MockCamera("61001654", "pco.edge 4.2m LT")
+        h1 = PcoCameraHandle(d1)
+        h1.apply_initial_preset(fps=25)
+        h1.config.view_name = "cam1"
+        h1.config.bits = 8
+        h1.config.black = 0
+        h1.config.white = 4095
+        h1.apply_config(h1.config, sync_mode="software", global_fps=25)
+
+        frame_u8_bytes = h1.config.roi[2] * h1.config.roi[3]  # 1 byte per pixel for uint8
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = AcquisitionEngine(
+                [h1],
+                SyncSettings(mode="software", fps=25),
+                RecordingSettings(folder=tmp, prefix="u8", seconds=0.2, buffer_gib=0.05),
+            )
+            engine.run()
+            self.assertEqual(engine.state, "Complete", engine.error)
+            self.assertEqual(engine.committed["cam1"], 5)
+            # 5 uint8 frames must account as 5 * 1 B/px (not 2 B/px)
+            self.assertEqual(engine.buffer.peak, 5 * frame_u8_bytes)
+
+            # Verify SessionWriter.buffered_column + trimmed finish works cleanly
+            from multicam_record.session import SessionReader, SessionWriter
+
+            class _F:
+                def __init__(self, idx):
+                    self.pixels = np.full((h1.config.roi[3], h1.config.roi[2]), idx, dtype=np.uint8)
+                    self.hardware_time_ns = idx * 1000
+                    self.host_monotonic_ns = idx * 1000
+                    self.camera_frame_id = idx
+                    self.trigger_id = idx
+
+            wpath = Path(tmp) / "trim_test.zarr"
+            w = SessionWriter(wpath, [h1.config], sync_mode="daisy_chain", target_fps=25, planned_count=5)
+            w.append("cam1", [_F(1), _F(2), _F(3), _F(4)])
+            self.assertEqual(list(w.buffered_column("cam1", "trigger_id")), [1, 2, 3, 4])
+            # Simulate daisy-chain trim to 3 frames before finish()
+            w.counts["cam1"] = 3
+            w.finish("complete", "", 3)
+            r = SessionReader(wpath)
+            self.assertEqual(r.count("cam1"), 3)
+            self.assertEqual(list(r.column("cam1", "trigger_id")), [1, 2, 3])
+
 
 if __name__ == "__main__":
     unittest.main()

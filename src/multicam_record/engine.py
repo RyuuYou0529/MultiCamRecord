@@ -99,7 +99,10 @@ class AcquisitionEngine:
         buf_gib = recording.buffer_gib if recording else 0.5
         self.buffer = FrameBuffer(int(buf_gib * 2**30))
         if not self.preview:
-            min_needed = sum(h.config.roi[2] * h.config.roi[3] * 2 for h in self.handles)
+            min_needed = sum(
+                h.config.roi[2] * h.config.roi[3] * max(1, int(h.config.bits) // 8)
+                for h in self.handles
+            )
             if self.buffer.capacity < min_needed:
                 raise ValueError("RAM buffer must fit at least one frame per active camera")
         for h in self.handles:
@@ -214,11 +217,10 @@ class AcquisitionEngine:
                             self.received[name] = max(0, self.received[name] - 1)
                             continue
                     seq_idx += 1
-                    raw_bytes = frame.pixels.nbytes
                     saved_pixels = process_frame(frame.pixels, handle.config, self._frame_hook)
                     frame.pixels = saved_pixels
                     if not self.preview:
-                        self.buffer.put_nowait((name, frame, raw_bytes))
+                        self.buffer.put_nowait((name, frame, saved_pixels.nbytes))
                     if frame.host_monotonic_ns - last_thumb_ns >= 45_000_000:
                         self.latest[name] = saved_pixels
                         last_thumb_ns = frame.host_monotonic_ns
@@ -500,8 +502,22 @@ class AcquisitionEngine:
 
             if disk_thread is not None:
                 self.buffer.put(None)
-                disk_thread.join(timeout=10.0)
-                if writer_failed.is_set():
+                last_progress = (sum(self.committed.values()), self.buffer.used, self.pending_bytes)
+                last_progress_t = time.monotonic()
+                while disk_thread.is_alive() and not writer_failed.is_set():
+                    disk_thread.join(timeout=1.0)
+                    cur_progress = (sum(self.committed.values()), self.buffer.used, self.pending_bytes)
+                    if cur_progress != last_progress:
+                        last_progress = cur_progress
+                        last_progress_t = time.monotonic()
+                    elif time.monotonic() - last_progress_t >= 60.0:
+                        DIAG.warning(
+                            "disk",
+                            "Disk writer stalled during finalization; stopping drain after 60s without progress",
+                            buf_mib=round((self.buffer.used + self.pending_bytes) / 2**20, 1),
+                        )
+                        break
+                if writer_failed.is_set() or disk_thread.is_alive():
                     while True:
                         try:
                             self.buffer.get_nowait()
@@ -522,7 +538,10 @@ class AcquisitionEngine:
                         sname = h.config.view_name
                         sn = writer.counts.get(sname, 0)
                         if sn > 0:
-                            tids = writer.arrays[sname]["trigger_id"][:sn]
+                            if hasattr(writer, "buffered_column"):
+                                tids = writer.buffered_column(sname, "trigger_id")
+                            else:
+                                tids = writer.arrays[sname]["trigger_id"][:sn]
                             keep_n = int(np.sum(tids <= head_n))
                             if keep_n < sn:
                                 writer.counts[sname] = keep_n

@@ -155,6 +155,14 @@ class SessionWriter:
             tbuf[field].append(np.asarray([getattr(f, field) for f in frames], dtype=f_dtype))
         self.counts[name] = end
 
+    def buffered_column(self, name: str, field: str) -> np.ndarray:
+        end = int(self.counts.get(name, 0))
+        f_dtype = TIME_FIELD_DTYPES[field]
+        parts = (self._time_bufs.get(name) or {}).get(field) or []
+        if end <= 0 or not parts:
+            return np.empty((0,), dtype=f_dtype)
+        return np.concatenate(parts)[:end]
+
     def finish(
         self,
         state: str,
@@ -177,7 +185,7 @@ class SessionWriter:
                     arrays[field].resize((end,))
                 parts = tbuf.get(field) or []
                 if end > 0 and parts:
-                    arrays[field][:end] = np.concatenate(parts)
+                    arrays[field][:end] = np.concatenate(parts)[:end]
             self.groups[name].attrs["committed"] = end
 
         attrs = dict(
