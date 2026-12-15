@@ -175,6 +175,8 @@ class InspectorWindow(W.QMainWindow):
             return
         self.timer.stop()
         self.play.setText("Play")
+        if self.data is not None and hasattr(self.data.session, "close"):
+            self.data.session.close()
         self.data = data
         self.single_mode = False
         self.focused_view = data.session.names[0] if data.session.names else None
@@ -241,14 +243,22 @@ class InspectorWindow(W.QMainWindow):
 
         mode_label = "Trigger Aligned" if self.data.verified else "Time Aligned"
         summary = [f"{mode_label}  ·  {self.data.time_seconds(tick):.3f} s  ·  Tick {tick + 1}/{self.data.length}"]
-        attrs = self.data.session.root.attrs
+        attrs = self.data.root_attrs
         if attrs.get("reason"):
             summary.append(str(attrs["reason"]))
         dropped = attrs.get("dropped") or {}
         try:
+            indices = {name: self.data.index_at(name, tick) for name in names}
+            if hasattr(self.data.session, "frames_batch"):
+                frames = self.data.session.frames_batch([(name, indices[name]) for name in names])
+            else:
+                frames = {
+                    name: (None if indices[name] is None else self.data.session.frame(name, indices[name]))
+                    for name in names
+                }
             for name in names:
-                idx = self.data.index_at(name, tick)
-                frame = None if idx is None else self.data.session.frame(name, idx)
+                idx = indices[name]
+                frame = frames.get(name)
                 black, white, gamma = self.data.levels.get(name, (0, 65535, 1.0))
                 drop_n = dropped.get(name, 0)
                 meta = f"{self.data.session.count(name)} frames" + (f" · drop {drop_n}" if drop_n else "")
@@ -263,9 +273,18 @@ class InspectorWindow(W.QMainWindow):
                     empty_text="Missing frame",
                 )
                 if idx is not None:
-                    grp = self.data.session.cameras[name]
-                    summary.append(f"{name} #{grp['camera_frame_id'][idx]}")
+                    fids = self.data.frame_ids.get(name)
+                    fid = int(fids[idx]) if (fids is not None and idx < len(fids)) else (idx + 1)
+                    summary.append(f"{name} #{fid}")
             self.info.setText("   |   ".join(summary))
+            if self.timer.isActive() and hasattr(self.data.session, "prefetch"):
+                step_ahead = max(
+                    (self.data.session._chunk_frames.get(n, 4) for n in names),
+                    default=4,
+                )
+                next_tick = tick + step_ahead
+                if next_tick < self.data.length:
+                    self.data.session.prefetch([(n, self.data.index_at(n, next_tick)) for n in names])
         except Exception as exc:
             self.timer.stop()
             self.info.setText(f"Read failed: {exc}")
@@ -306,6 +325,8 @@ class InspectorWindow(W.QMainWindow):
             event.ignore()
             self.statusBar().showMessage("Finishing MP4 export...")
         else:
+            if self.data is not None and hasattr(self.data.session, "close"):
+                self.data.session.close()
             event.accept()
 
 

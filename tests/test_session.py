@@ -88,6 +88,59 @@ class SessionIOTests(unittest.TestCase):
 
             # Second run overwrites cleanly
             analyze_session(zarr_path)
+            reader.close()
+            inspector.session.close()
+
+    def test_reader_chunk_cache_batch_and_prefetch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            zarr_path = Path(tmp) / "cache_test.zarr"
+            cfgs = [
+                CameraConfig(serial="1", view_name="cam1", roi=(0, 0, 64, 48), bits=8),
+                CameraConfig(serial="2", view_name="cam2", roi=(0, 0, 64, 48), bits=8),
+            ]
+            writer = SessionWriter(zarr_path, cfgs, sync_mode="pico", target_fps=24, planned_count=8)
+            for name in ("cam1", "cam2"):
+                batch = [
+                    Frame(np.full((48, 64), (i + 1) * 10, dtype=np.uint8), i * 1000, i * 1000, i + 1, i + 1)
+                    for i in range(8)
+                ]
+                writer.append(name, batch)
+            writer.finish("complete", "", pulses_sent=8)
+
+            ins = Inspector(zarr_path)
+            try:
+                self.assertEqual(list(ins.frame_ids["cam1"]), list(range(1, 9)))
+                # Wrap underlying Zarr array to count actual chunk reads
+                reads = {"cam1": 0, "cam2": 0}
+                for name in ("cam1", "cam2"):
+                    orig = ins.session._frame_arrays[name]
+
+                    class _CountingArray:
+                        def __init__(self, arr, key):
+                            self._arr = arr
+                            self._key = key
+
+                        def __getitem__(self, item):
+                            reads[self._key] += 1
+                            return self._arr[item]
+
+                    ins.session._frame_arrays[name] = _CountingArray(orig, name)
+
+                # Reading all 4 frames of chunk 0 via frames_batch must only hit Zarr ONCE per camera
+                for idx in range(4):
+                    out = ins.session.frames_batch([("cam1", idx), ("cam2", idx)])
+                    self.assertEqual(int(out["cam1"][0, 0]), (idx + 1) * 10)
+                    self.assertEqual(int(out["cam2"][0, 0]), (idx + 1) * 10)
+                self.assertEqual(reads, {"cam1": 1, "cam2": 1})
+
+                # Prefetch chunk 1 in background and verify subsequent read hits cache (total reads = 2)
+                ins.session.prefetch([("cam1", 4), ("cam2", 4)])
+                for idx in range(4, 8):
+                    out = ins.session.frames_batch([("cam1", idx), ("cam2", idx)])
+                    self.assertEqual(int(out["cam1"][0, 0]), (idx + 1) * 10)
+                self.assertEqual(reads, {"cam1": 2, "cam2": 2})
+            finally:
+                ins.session.close()
 
 
 if __name__ == "__main__":

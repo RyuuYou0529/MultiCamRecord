@@ -1,3 +1,5 @@
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import datetime, timezone
 from fractions import Fraction
@@ -212,27 +214,142 @@ class SessionWriter:
 
 
 class SessionReader:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, cache_chunks: int = 24):
         self.path = Path(path)
         self.root = zarr.open_group(str(path), mode="r")
-        if self.root.attrs.get("schema_version") != SCHEMA_VERSION:
+        self.root_attrs = dict(self.root.attrs)
+        if self.root_attrs.get("schema_version") != SCHEMA_VERSION:
             raise ValueError("Unsupported session schema version")
         self.cameras = self.root["cameras"]
-        chain = list(self.root.attrs.get("chain_order") or [])
+        chain = list(self.root_attrs.get("chain_order") or [])
         all_names = list(self.cameras.group_keys())
         if chain:
             rank = {n: i for i, n in enumerate(chain)}
             self.names = sorted(all_names, key=lambda n: (rank.get(n, 9999), n))
         else:
             self.names = sorted(all_names)
+        self._counts: dict[str, int] = {}
+        self._frame_arrays: dict[str, object] = {}
+        self._chunk_frames: dict[str, int] = {}
+        self._cam_attrs: dict[str, dict] = {}
+        self._read_locks: dict[str, Lock] = {}
+        for name in self.names:
+            grp = self.cameras[name]
+            attrs = dict(grp.attrs)
+            self._cam_attrs[name] = attrs
+            self._counts[name] = int(attrs["committed"])
+            arr = grp["frames"]
+            self._frame_arrays[name] = arr
+            chunk_n = int(attrs.get("chunk_frames") or 0)
+            if chunk_n <= 0:
+                chunks = getattr(arr, "chunks", None)
+                chunk_n = int(chunks[0]) if chunks else DEFAULT_CHUNK_FRAMES
+            self._chunk_frames[name] = max(1, chunk_n)
+            self._read_locks[name] = Lock()
+        self._cache_cap = max(len(self.names) * 4, int(cache_chunks))
+        self._chunk_cache: OrderedDict[tuple[str, int], np.ndarray] = OrderedDict()
+        self._cache_lock = Lock()
+        self._prefetching: set[tuple[str, int]] = set()
+        self._pool: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=min(5, len(self.names)), thread_name_prefix="mc-read")
+            if self.names
+            else None
+        )
+
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=False)
+            self._pool = None
 
     def count(self, name: str) -> int:
-        return int(self.cameras[name].attrs["committed"])
+        return self._counts[name]
 
     def frame(self, name: str, index: int) -> np.ndarray:
-        if not 0 <= index < self.count(name):
+        total = self._counts[name]
+        if not 0 <= index < total:
             raise IndexError(index)
-        return self.cameras[name]["frames"][index]
+        chunk_len = self._chunk_frames[name]
+        chunk_idx = index // chunk_len
+        key = (name, chunk_idx)
+        with self._cache_lock:
+            block = self._chunk_cache.get(key)
+            if block is not None:
+                self._chunk_cache.move_to_end(key)
+                return block[index - chunk_idx * chunk_len]
+        with self._read_locks[name]:
+            with self._cache_lock:
+                block = self._chunk_cache.get(key)
+                if block is not None:
+                    self._chunk_cache.move_to_end(key)
+                    return block[index - chunk_idx * chunk_len]
+            c0 = chunk_idx * chunk_len
+            c1 = min(total, c0 + chunk_len)
+            block = np.asarray(self._frame_arrays[name][c0:c1])
+            with self._cache_lock:
+                self._chunk_cache[key] = block
+                self._chunk_cache.move_to_end(key)
+                while len(self._chunk_cache) > self._cache_cap:
+                    self._chunk_cache.popitem(last=False)
+            return block[index - c0]
+
+    def frames_batch(self, requests: list[tuple[str, int | None]]) -> dict[str, np.ndarray | None]:
+        out: dict[str, np.ndarray | None] = {}
+        misses: list[tuple[str, int]] = []
+        with self._cache_lock:
+            for name, idx in requests:
+                if idx is None:
+                    out[name] = None
+                    continue
+                chunk_len = self._chunk_frames[name]
+                chunk_idx = idx // chunk_len
+                key = (name, chunk_idx)
+                block = self._chunk_cache.get(key)
+                if block is not None:
+                    self._chunk_cache.move_to_end(key)
+                    out[name] = block[idx - chunk_idx * chunk_len]
+                else:
+                    misses.append((name, idx))
+        if not misses:
+            return out
+        if self._pool is None or len(misses) == 1:
+            for name, idx in misses:
+                out[name] = self.frame(name, idx)
+            return out
+        futs = [(name, self._pool.submit(self.frame, name, idx)) for name, idx in misses]
+        for name, fut in futs:
+            out[name] = fut.result()
+        return out
+
+    def prefetch(self, requests: list[tuple[str, int | None]]) -> None:
+        if self._pool is None:
+            return
+        to_load: list[tuple[str, int, tuple[str, int]]] = []
+        with self._cache_lock:
+            for name, idx in requests:
+                if idx is None or not 0 <= idx < self._counts.get(name, 0):
+                    continue
+                chunk_len = self._chunk_frames[name]
+                key = (name, idx // chunk_len)
+                if key in self._chunk_cache or key in self._prefetching:
+                    continue
+                self._prefetching.add(key)
+                to_load.append((name, idx, key))
+
+        def _run(cam_name: str, frame_idx: int, cache_key: tuple[str, int]) -> None:
+            try:
+                self.frame(cam_name, frame_idx)
+            except Exception:
+                pass
+            finally:
+                with self._cache_lock:
+                    self._prefetching.discard(cache_key)
+
+        for cam_name, frame_idx, cache_key in to_load:
+            try:
+                self._pool.submit(_run, cam_name, frame_idx, cache_key)
+            except RuntimeError:
+                with self._cache_lock:
+                    self._prefetching.discard(cache_key)
 
     def column(self, name: str, field: str) -> np.ndarray:
         return self.cameras[name][field][: self.count(name)]
@@ -243,26 +360,31 @@ class Inspector:
 
     def __init__(self, path: str | Path, *, reader_factory=SessionReader):
         self.session = reader_factory(path)
-        attrs = self.session.root.attrs
+        attrs = getattr(self.session, "root_attrs", None) or dict(self.session.root.attrs)
+        self.root_attrs = attrs
         self.sync_mode = str(attrs.get("sync_mode", "daisy_chain"))
         self.period_ns = max(1_000_000, int(attrs.get("period_us", 33_333)) * 1000)
         self.schedule = list(attrs.get("trigger_schedule") or [])
         self.variable_rate = len({int(s["period_us"]) for s in self.schedule}) > 1
 
-        self.host_times, self.hw_times, self.triggers, self.shapes, self.levels = {}, {}, {}, {}, {}
+        self.host_times, self.hw_times, self.triggers, self.frame_ids = {}, {}, {}, {}
+        self.shapes, self.levels = {}, {}
         self.cam_period_ns = {}
         for name in self.session.names:
             grp = self.session.cameras[name]
+            cam_attrs = getattr(self.session, "_cam_attrs", {}).get(name) or dict(grp.attrs)
             self.host_times[name] = self.session.column(name, "host_monotonic_ns")
             self.hw_times[name] = self.session.column(name, "hardware_time_ns")
             self.triggers[name] = self.session.column(name, "trigger_id")
-            self.shapes[name] = grp["frames"].shape[1:]
+            self.frame_ids[name] = self.session.column(name, "camera_frame_id")
+            arr = getattr(self.session, "_frame_arrays", {}).get(name) or grp["frames"]
+            self.shapes[name] = arr.shape[1:]
             self.levels[name] = (
-                int(grp.attrs.get("black", 0)),
-                int(grp.attrs.get("white", 65535)),
-                float(grp.attrs.get("gamma", 1.0)),
+                int(cam_attrs.get("black", 0)),
+                int(cam_attrs.get("white", 65535)),
+                float(cam_attrs.get("gamma", 1.0)),
             )
-            cam_fps = float(grp.attrs.get("target_fps") or attrs.get("target_fps") or 30.0)
+            cam_fps = float(cam_attrs.get("target_fps") or attrs.get("target_fps") or 30.0)
             self.cam_period_ns[name] = round(1e9 / max(0.1, cam_fps))
 
         non_empty = [n for n in self.session.names if len(self.host_times[n]) > 0]
