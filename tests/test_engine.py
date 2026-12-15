@@ -651,9 +651,20 @@ class EngineAndSyncTests(unittest.TestCase):
             self.assertEqual(engine.committed["cam1"], 5)
             # 5 uint8 frames must account as 5 * 1 B/px (not 2 B/px)
             self.assertEqual(engine.buffer.peak, 5 * frame_u8_bytes)
+            # Live/preview latest frame must remain raw uint16 so 8-bit Auto Levels & histograms are exact/idempotent
+            self.assertIn("cam1", engine.latest)
+            self.assertEqual(engine.latest["cam1"].dtype, np.uint16)
+            from multicam_record.processing import sample_histogram
+            from multicam_record.session import SessionReader, SessionWriter
+
+            stats = sample_histogram(engine.latest["cam1"])
+            self.assertEqual(stats["max_domain"], 65535)
+            self.assertLess(stats["auto_white"], 4095)
+            # While the persisted Zarr array is still uint8
+            rec_reader = SessionReader(engine.path)
+            self.assertEqual(rec_reader.frame("cam1", 0).dtype, np.uint8)
 
             # Verify SessionWriter.buffered_column + trimmed finish works cleanly
-            from multicam_record.session import SessionReader, SessionWriter
 
             class _F:
                 def __init__(self, idx):

@@ -2065,10 +2065,6 @@ class RecorderWindow(W.QMainWindow):
         _set_text(self.lbl_next_path, str(sample_path))
 
         fps = clamp_fps(self.top_fps.value())
-        raw_per_s = sum(
-            c.roi[2] * c.roi[3] * 2 * (c.target_fps if self.current_mode == "independent" else fps)
-            for c in active
-        )
         disk_per_s = sum(
             c.roi[2]
             * c.roi[3]
@@ -2076,7 +2072,7 @@ class RecorderWindow(W.QMainWindow):
             * (c.target_fps if self.current_mode == "independent" else fps)
             for c in active
         )
-        buf_s = (self.sp_buffer.value() * 2**30 / raw_per_s) if raw_per_s > 0 else 0.0
+        buf_s = (self.sp_buffer.value() * 2**30 / disk_per_s) if disk_per_s > 0 else 0.0
         warn = ""
         if self.current_mode != "independent" and active:
             ceilings = [c.estimated_fps for c in active if c.estimated_fps]

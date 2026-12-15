@@ -217,12 +217,18 @@ class AcquisitionEngine:
                             self.received[name] = max(0, self.received[name] - 1)
                             continue
                     seq_idx += 1
-                    saved_pixels = process_frame(frame.pixels, handle.config, self._frame_hook)
-                    frame.pixels = saved_pixels
+                    raw_pixels = (
+                        self._frame_hook(frame.pixels, handle.config)
+                        if self._frame_hook is not None
+                        else frame.pixels
+                    )
                     if not self.preview:
+                        saved_pixels = process_frame(raw_pixels, handle.config)
+                        frame.pixels = saved_pixels
                         self.buffer.put_nowait((name, frame, saved_pixels.nbytes))
                     if frame.host_monotonic_ns - last_thumb_ns >= 45_000_000:
-                        self.latest[name] = saved_pixels
+                        # Keep raw sensor pixels for live display, histogram, and idempotent Auto Levels
+                        self.latest[name] = raw_pixels
                         last_thumb_ns = frame.host_monotonic_ns
             except Full:
                 issues.put(f"{name}: RAM buffer overflow")
