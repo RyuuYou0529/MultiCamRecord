@@ -3,8 +3,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import datetime, timezone
 from fractions import Fraction
+import json
+import os
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 import time
 
 import numpy as np
@@ -20,6 +22,78 @@ from .schema import (
     TIME_FIELD_DTYPES,
     TIME_FIELDS,
 )
+
+
+EXPORT_CONTAINERS: dict[str, dict] = {
+    "mp4": {"label": "MP4 (.mp4)", "ext": ".mp4", "av_format": "mp4"},
+    "mkv": {"label": "MKV (.mkv)", "ext": ".mkv", "av_format": "matroska"},
+    "avi": {"label": "AVI (.avi)", "ext": ".avi", "av_format": "avi"},
+}
+
+EXPORT_CODECS: dict[str, dict] = {
+    "h265": {
+        "label": "H.265 / HEVC (Efficient)",
+        "codec": "libx265",
+        "containers": ("mp4", "mkv"),
+        "lossless": False,
+        "supports_crf": True,
+        "supports_preset": True,
+        "default_crf": 18,
+        "default_preset": "fast",
+    },
+    "h264": {
+        "label": "H.264 / AVC (Compatible)",
+        "codec": "libx264",
+        "containers": ("mp4", "mkv", "avi"),
+        "lossless": False,
+        "supports_crf": True,
+        "supports_preset": True,
+        "default_crf": 18,
+        "default_preset": "fast",
+    },
+    "ffv1": {
+        "label": "FFV1 (Lossless · Native 8/16-bit)",
+        "codec": "ffv1",
+        "containers": ("mkv", "avi"),
+        "lossless": True,
+        "supports_crf": False,
+        "supports_preset": False,
+        "default_crf": 0,
+        "default_preset": "",
+    },
+    "h264_lossless": {
+        "label": "H.264 (Lossless · 8-bit)",
+        "codec": "libx264",
+        "containers": ("mp4", "mkv"),
+        "lossless": True,
+        "supports_crf": False,
+        "supports_preset": True,
+        "default_crf": 0,
+        "default_preset": "fast",
+    },
+    "h265_lossless": {
+        "label": "H.265 (Lossless · 8-bit)",
+        "codec": "libx265",
+        "containers": ("mp4", "mkv"),
+        "lossless": True,
+        "supports_crf": False,
+        "supports_preset": True,
+        "default_crf": 0,
+        "default_preset": "fast",
+    },
+}
+
+EXPORT_PRESETS: tuple[str, ...] = ("ultrafast", "veryfast", "fast", "medium", "slow")
+
+
+class ExportCancelled(RuntimeError):
+    """Raised when a multi-camera video export is cancelled mid-flight."""
+
+
+def _safe_file_stem(text: str, fallback: str = "export") -> str:
+    cleaned = "".join(ch if (ch.isalnum() or ch in ("-", "_", ".")) else "_" for ch in str(text).strip())
+    cleaned = cleaned.strip("._")
+    return cleaned or fallback
 
 
 def _make_metered_store(root, *, read_only: bool = False):
@@ -214,7 +288,7 @@ class SessionWriter:
 
 
 class SessionReader:
-    def __init__(self, path: str | Path, *, cache_chunks: int = 24):
+    def __init__(self, path: str | Path, *, cache_chunks: int = 48):
         self.path = Path(path)
         self.root = zarr.open_group(str(path), mode="r")
         self.root_attrs = dict(self.root.attrs)
@@ -291,6 +365,28 @@ class SessionReader:
                 while len(self._chunk_cache) > self._cache_cap:
                     self._chunk_cache.popitem(last=False)
             return block[index - c0]
+
+    def frames_cached(
+        self, requests: list[tuple[str, int | None]]
+    ) -> tuple[dict[str, np.ndarray | None], bool]:
+        """Non-blocking cache lookup returning (frames_by_name, all_hit)."""
+        out: dict[str, np.ndarray | None] = {}
+        all_hit = True
+        with self._cache_lock:
+            for name, idx in requests:
+                if idx is None:
+                    out[name] = None
+                    continue
+                chunk_len = self._chunk_frames[name]
+                chunk_idx = idx // chunk_len
+                key = (name, chunk_idx)
+                block = self._chunk_cache.get(key)
+                if block is not None:
+                    self._chunk_cache.move_to_end(key)
+                    out[name] = block[idx - chunk_idx * chunk_len]
+                else:
+                    all_hit = False
+        return out, all_hit
 
     def frames_batch(self, requests: list[tuple[str, int | None]]) -> dict[str, np.ndarray | None]:
         out: dict[str, np.ndarray | None] = {}
@@ -464,40 +560,290 @@ class Inspector:
         black, white, gamma = self.levels.get(name, (0, 65535, 1.0))
         return display_gray8(raw, black, white, gamma)
 
-    def export(self, path: str | Path, names: list[str], first: int, last: int) -> None:
+    def slice_ticks(
+        self,
+        start: int | None = 0,
+        stop: int | None = None,
+        step: int = 1,
+    ) -> range:
+        """Resolve Python-style [start:stop:step] (0-based, half-open) against session length."""
+        step_i = int(step)
+        if step_i <= 0:
+            raise ValueError("step must be a positive integer (>= 1)")
+        s_start = 0 if start is None else int(start)
+        s_stop = self.length if stop is None else int(stop)
+        lo, hi, st = slice(s_start, s_stop, step_i).indices(self.length)
+        return range(lo, hi, st)
+
+    def export_rate(
+        self,
+        ticks: range,
+        *,
+        fps_mode: str = "realtime",
+    ) -> Fraction:
+        """Compute exact rational output FPS for a tick slice."""
+        if fps_mode not in ("realtime", "original"):
+            raise ValueError(f"Unsupported fps_mode: {fps_mode}")
+        base_rate = Fraction(10**9, self.period_ns)
+        if self.variable_rate and len(ticks) > 1:
+            span_s = self.time_seconds(ticks[-1]) - self.time_seconds(ticks[0])
+            if span_s > 0:
+                base_rate = Fraction(round((ticks[-1] - ticks[0]) * 1000), max(1, round(span_s * 1000)))
+        rate = (base_rate / max(1, ticks.step)) if fps_mode == "realtime" else base_rate
+        return rate.limit_denominator(100_000)
+
+    def export(
+        self,
+        out_dir: str | Path,
+        names: list[str],
+        *,
+        start: int | None = 0,
+        stop: int | None = None,
+        step: int = 1,
+        container: str = "mp4",
+        codec: str = "h265",
+        crf: int = 18,
+        preset: str = "fast",
+        fps_mode: str = "realtime",
+        prefix: str | None = None,
+        overwrite: bool = False,
+        write_manifest: bool = True,
+        progress_cb=None,
+        cancel_event: Event | None = None,
+    ) -> dict[str, object]:
+        """
+        Export each selected camera view to its own standalone video file (no stitching)
+        using Python slice semantics [start:stop:step].
+        """
         import av
 
-        if not names or not 0 <= first <= last < self.length:
-            raise ValueError("Select at least one camera and a valid tick range")
-        height = max(self.shapes[n][0] for n in names)
-        width = sum(self.shapes[n][1] for n in names)
-        rate = Fraction(10**9, self.period_ns)
-        if self.variable_rate and last > first:
-            span_s = self.time_seconds(last) - self.time_seconds(first)
-            if span_s > 0:
-                rate = Fraction(round((last - first) * 1000), max(1, round(span_s * 1000)))
-        dest = Path(path)
-        with dest.open("xb") as fh:
-            try:
-                with av.open(fh, "w", format="mp4") as movie:
-                    video = movie.add_stream("libx264", rate=rate)
-                    video.width = width + width % 2
-                    video.height = height + height % 2
-                    video.pix_fmt = "yuv420p"
-                    for tick in range(first, last + 1):
-                        canvas = np.zeros((video.height, video.width), dtype=np.uint8)
-                        x = 0
-                        for name in names:
-                            h, w = self.shapes[name]
-                            img8 = self.display_image(name, tick)
-                            if img8 is not None:
-                                canvas[:h, x : x + w] = img8
-                            x += w
-                        for packet in video.encode(av.VideoFrame.from_ndarray(canvas, format="gray")):
+        if not names:
+            raise ValueError("Select at least one camera to export")
+        for name in names:
+            if name not in self.shapes:
+                raise ValueError(f"Unknown camera view: {name}")
+        if container not in EXPORT_CONTAINERS:
+            raise ValueError(f"Unsupported container: {container}")
+        if codec not in EXPORT_CODECS:
+            raise ValueError(f"Unsupported codec: {codec}")
+        codec_spec = EXPORT_CODECS[codec]
+        if container not in codec_spec["containers"]:
+            allowed = ", ".join(c.upper() for c in codec_spec["containers"])
+            raise ValueError(f"{codec_spec['label']} is not compatible with {container.upper()} (use: {allowed})")
+
+        ticks = self.slice_ticks(start, stop, step)
+        n_frames = len(ticks)
+        if n_frames == 0:
+            raise ValueError("Slice [start:stop:step] selects 0 frames")
+
+        rate = self.export_rate(ticks, fps_mode=fps_mode)
+        cont_spec = EXPORT_CONTAINERS[container]
+        ext = cont_spec["ext"]
+        av_format = cont_spec["av_format"]
+        ffmpeg_codec = codec_spec["codec"]
+        is_lossless = bool(codec_spec["lossless"])
+        crf_val = max(0, min(51, int(crf)))
+        preset_val = str(preset or codec_spec["default_preset"])
+
+        dest_dir = Path(out_dir)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        default_prefix = Path(self.session.path).stem
+        file_prefix = _safe_file_stem(prefix if prefix is not None else default_prefix, default_prefix)
+
+        targets: dict[str, Path] = {
+            name: dest_dir / f"{file_prefix}_{_safe_file_stem(name, name)}{ext}"
+            for name in names
+        }
+        manifest_path = (dest_dir / f"{file_prefix}_manifest.json") if write_manifest else None
+
+        if not overwrite:
+            existing = [p for p in targets.values() if p.exists()]
+            if manifest_path is not None and manifest_path.exists():
+                existing.append(manifest_path)
+            if existing:
+                raise FileExistsError(f"Output already exists: {existing[0]}")
+
+        staged_parts: list[tuple[Path, Path]] = []
+        active_part: Path | None = None
+        cam_meta: dict[str, dict] = {}
+        missing_ticks_by_cam: dict[str, list[int]] = {}
+        total_cams = len(names)
+
+        try:
+            for cam_idx, name in enumerate(names):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ExportCancelled("Export cancelled")
+
+                dest = targets[name]
+                part_path = dest.with_name(f".{dest.name}.part")
+                active_part = part_path
+                h, w = self.shapes[name]
+                cam_attrs = getattr(self.session, "_cam_attrs", {}).get(name) or dict(self.session.cameras[name].attrs)
+                arr = getattr(self.session, "_frame_arrays", {}).get(name) or self.session.cameras[name]["frames"]
+                src_is_16 = arr.dtype == np.uint16 or int(cam_attrs.get("bits", 8)) > 8
+                black, white, gamma = self.levels.get(name, (0, 65535, 1.0))
+
+                with av.open(str(part_path), "w", format=av_format) as movie:
+                    video = movie.add_stream(ffmpeg_codec, rate=rate)
+                    supported_fmts = {vf.name for vf in (video.codec_context.codec.video_formats or ())}
+
+                    if codec == "ffv1":
+                        if src_is_16 and "gray16le" in supported_fmts:
+                            pix_fmt = "gray16le"
+                            in_fmt = "gray16le"
+                            out_dtype = np.uint16
+                            use_native_raw = True
+                        else:
+                            pix_fmt = "gray" if "gray" in supported_fmts else "yuv420p"
+                            in_fmt = "gray"
+                            out_dtype = np.uint8
+                            use_native_raw = not src_is_16
+                        opts = {"level": "3", "coder": "1", "context": "1", "g": "1", "slices": "4"}
+                    elif codec == "h264_lossless":
+                        pix_fmt = "gray" if "gray" in supported_fmts else "yuv420p"
+                        in_fmt = "gray"
+                        out_dtype = np.uint8
+                        use_native_raw = not src_is_16
+                        opts = {"crf": "0", "preset": preset_val or "fast"}
+                    elif codec == "h265_lossless":
+                        pix_fmt = "gray" if "gray" in supported_fmts else "yuv420p"
+                        in_fmt = "gray"
+                        out_dtype = np.uint8
+                        use_native_raw = not src_is_16
+                        opts = {"preset": preset_val or "fast", "x265-params": "lossless=1:log-level=error"}
+                    elif codec == "h265":
+                        pix_fmt = "yuv420p"
+                        in_fmt = "gray"
+                        out_dtype = np.uint8
+                        use_native_raw = False
+                        opts = {"crf": str(crf_val), "preset": preset_val or "fast", "x265-params": "log-level=error"}
+                    else:  # h264
+                        pix_fmt = "yuv420p"
+                        in_fmt = "gray"
+                        out_dtype = np.uint8
+                        use_native_raw = False
+                        opts = {"crf": str(crf_val), "preset": preset_val or "fast"}
+
+                    pad_even = pix_fmt == "yuv420p"
+                    out_w = w + (w % 2 if pad_even else 0)
+                    out_h = h + (h % 2 if pad_even else 0)
+                    video.width = out_w
+                    video.height = out_h
+                    video.pix_fmt = pix_fmt
+                    video.options = opts
+                    if codec in ("h265", "h265_lossless") and container == "mp4":
+                        try:
+                            video.codec_tag = "hvc1"
+                        except Exception:
+                            pass
+
+                    need_pad = (out_h != h) or (out_w != w)
+                    blank = np.zeros((out_h, out_w), dtype=out_dtype)
+                    missing_ticks: list[int] = []
+                    first_src_idx: int | None = None
+                    last_src_idx: int | None = None
+                    hwt = self.hw_times.get(name)
+
+                    for i, tick in enumerate(ticks):
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise ExportCancelled("Export cancelled")
+                        idx = self.index_at(name, tick)
+                        if idx is None:
+                            missing_ticks.append(int(tick))
+                            frame_arr = blank
+                        else:
+                            if first_src_idx is None:
+                                first_src_idx = idx
+                            last_src_idx = idx
+                            raw = self.session.frame(name, idx)
+                            if use_native_raw:
+                                img = np.asarray(raw, dtype=out_dtype)
+                            else:
+                                img = display_gray8(raw, black, white, gamma)
+                            if need_pad:
+                                canvas = np.zeros((out_h, out_w), dtype=out_dtype)
+                                canvas[:h, :w] = img
+                                frame_arr = canvas
+                            else:
+                                frame_arr = np.ascontiguousarray(img)
+                        for packet in video.encode(av.VideoFrame.from_ndarray(frame_arr, format=in_fmt)):
                             movie.mux(packet)
+                        if progress_cb is not None and (i == 0 or (i + 1) % 8 == 0 or i + 1 == n_frames):
+                            progress_cb(name, cam_idx, total_cams, i + 1, n_frames)
+
                     for packet in video.encode():
                         movie.mux(packet)
-            except Exception:
-                fh.close()
-                dest.unlink(missing_ok=True)
-                raise
+
+                staged_parts.append((part_path, dest))
+                active_part = None
+                missing_ticks_by_cam[name] = missing_ticks
+
+                first_hw_ns = int(hwt[first_src_idx]) if (hwt is not None and first_src_idx is not None and first_src_idx < len(hwt)) else None
+                last_hw_ns = int(hwt[last_src_idx]) if (hwt is not None and last_src_idx is not None and last_src_idx < len(hwt)) else None
+                cam_meta[name] = {
+                    "file": dest.name,
+                    "resolution": [int(out_w), int(out_h)],
+                    "source_resolution": [int(w), int(h)],
+                    "source_bits": 16 if src_is_16 else 8,
+                    "pix_fmt": pix_fmt,
+                    "levels": {"black": int(black), "white": int(white), "gamma": float(gamma)},
+                    "missing_frames": len(missing_ticks),
+                    "first_source_index": first_src_idx,
+                    "last_source_index": last_src_idx,
+                    "first_hardware_time_ns": first_hw_ns,
+                    "last_hardware_time_ns": last_hw_ns,
+                }
+
+            if manifest_path is not None:
+                manifest = {
+                    "generated_utc": datetime.now(timezone.utc).isoformat(),
+                    "session_path": str(Path(self.session.path).resolve()),
+                    "session_name": Path(self.session.path).name,
+                    "sync_mode": self.sync_mode,
+                    "verified_trigger_alignment": bool(self.verified),
+                    "slice": {
+                        "start": int(ticks.start),
+                        "stop": int(ticks.stop),
+                        "step": int(ticks.step),
+                        "frame_count": n_frames,
+                        "first_tick": int(ticks[0]),
+                        "last_tick": int(ticks[-1]),
+                        "start_time_s": round(self.time_seconds(ticks[0]), 6),
+                        "end_time_s": round(self.time_seconds(ticks[-1]), 6),
+                    },
+                    "encoding": {
+                        "container": container,
+                        "codec": codec,
+                        "ffmpeg_codec": ffmpeg_codec,
+                        "lossless": is_lossless,
+                        "crf": crf_val if codec_spec["supports_crf"] else None,
+                        "preset": preset_val if codec_spec["supports_preset"] else None,
+                        "fps_mode": fps_mode,
+                        "output_fps": round(float(rate), 6),
+                        "output_fps_fraction": f"{rate.numerator}/{rate.denominator}",
+                    },
+                    "cameras": cam_meta,
+                    "missing_ticks_by_camera": missing_ticks_by_cam,
+                }
+                part_m = manifest_path.with_name(f".{manifest_path.name}.part")
+                active_part = part_m
+                part_m.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+                staged_parts.append((part_m, manifest_path))
+                active_part = None
+
+            for part_p, final_p in staged_parts:
+                os.replace(part_p, final_p)
+
+            return {
+                "out_dir": dest_dir,
+                "files": {n: targets[n] for n in names},
+                "manifest": manifest_path,
+                "frame_count": n_frames,
+                "output_fps": float(rate),
+            }
+        except Exception:
+            if active_part is not None:
+                active_part.unlink(missing_ok=True)
+            for part_p, _ in staged_parts:
+                part_p.unlink(missing_ok=True)
+            raise

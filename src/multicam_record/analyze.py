@@ -52,44 +52,70 @@ def _envelope_series(x: np.ndarray, y: np.ndarray, max_bins: int = 1200):
     return np.asarray(bx), np.asarray(bmed), np.asarray(bmin), np.asarray(bmax)
 
 
-def analyze_session(
+def _analyze_core(
     session_path: str | Path,
     *,
-    out_dir: str | Path | None = None,
-) -> tuple[dict, str, Path, Path]:
-    """
-    Analyze a `.zarr` session for multi-view 3D reconstruction readiness:
-      1. Cross-view parameter consistency & exposure-midpoint shift
-      2. Timestamp & trigger_id correspondence (`DIRECT_INDEX_SAFE` + pairwise sync residuals)
-      3. Per-view drop attribution & multi-view triangulation completeness yield
-      4. Micro IFI jitter, macro 1s/60s windowed FPS uniformity & clock drift
-    """
+    reader: SessionReader | None = None,
+    preloaded: dict[str, dict[str, np.ndarray]] | None = None,
+):
     spath = Path(session_path).resolve()
     if not spath.exists():
         raise FileNotFoundError(f"Session not found: {spath}")
 
-    reader = SessionReader(spath)
-    ra = dict(reader.root.attrs)
-    names = list(reader.names)
-    num_cams = len(names)
-    sync_mode = str(ra.get("sync_mode", "daisy_chain"))
-    target_fps = float(ra.get("target_fps", 30.0))
-    nominal_period_ms = 1000.0 / max(0.1, target_fps)
-    nominal_period_ns = 1e9 / max(0.1, target_fps)
-    pulses_attr = int(ra.get("pulses_sent", 0))
+    owns_reader = reader is None
+    if reader is None:
+        reader = SessionReader(spath)
+    try:
+        ra = getattr(reader, "root_attrs", None) or dict(reader.root.attrs)
+        names = list(reader.names)
+        num_cams = len(names)
+        sync_mode = str(ra.get("sync_mode", "daisy_chain"))
+        target_fps = float(ra.get("target_fps", 30.0))
+        nominal_period_ms = 1000.0 / max(0.1, target_fps)
+        nominal_period_ns = 1e9 / max(0.1, target_fps)
+        pulses_attr = int(ra.get("pulses_sent", 0))
 
-    # Load all 1D columns (only ~24 B/frame: 864k frames = ~20 MiB/cam)
-    cam_attrs = {}
-    cam_hw = {}
-    cam_host = {}
-    cam_fid = {}
-    cam_tid = {}
-    for n in names:
-        cam_attrs[n] = dict(reader.cameras[n].attrs)
-        cam_hw[n] = reader.column(n, "hardware_time_ns").astype(np.int64, copy=False)
-        cam_host[n] = reader.column(n, "host_monotonic_ns").astype(np.int64, copy=False)
-        cam_fid[n] = reader.column(n, "camera_frame_id").astype(np.int64, copy=False)
-        cam_tid[n] = reader.column(n, "trigger_id").astype(np.int64, copy=False)
+        # Load all 1D columns (or reuse preloaded arrays from Inspector with zero extra I/O)
+        cam_attrs = {}
+        cam_hw = {}
+        cam_host = {}
+        cam_fid = {}
+        cam_tid = {}
+        cam_shards = {}
+        cam_chunks = {}
+        pre_hw = (preloaded or {}).get("hw_times") or {}
+        pre_host = (preloaded or {}).get("host_times") or {}
+        pre_fid = (preloaded or {}).get("frame_ids") or {}
+        pre_tid = (preloaded or {}).get("triggers") or {}
+        for n in names:
+            cached_attrs = getattr(reader, "_cam_attrs", None)
+            cam_attrs[n] = dict(cached_attrs[n]) if (cached_attrs and n in cached_attrs) else dict(reader.cameras[n].attrs)
+            cam_hw[n] = (
+                pre_hw[n].astype(np.int64, copy=False)
+                if n in pre_hw
+                else reader.column(n, "hardware_time_ns").astype(np.int64, copy=False)
+            )
+            cam_host[n] = (
+                pre_host[n].astype(np.int64, copy=False)
+                if n in pre_host
+                else reader.column(n, "host_monotonic_ns").astype(np.int64, copy=False)
+            )
+            cam_fid[n] = (
+                pre_fid[n].astype(np.int64, copy=False)
+                if n in pre_fid
+                else reader.column(n, "camera_frame_id").astype(np.int64, copy=False)
+            )
+            cam_tid[n] = (
+                pre_tid[n].astype(np.int64, copy=False)
+                if n in pre_tid
+                else reader.column(n, "trigger_id").astype(np.int64, copy=False)
+            )
+            f_arr = getattr(reader, "_frame_arrays", {}).get(n) or reader.cameras[n]["frames"]
+            cam_shards[n] = list(getattr(f_arr, "shards", None) or [])
+            cam_chunks[n] = list(getattr(f_arr, "chunks", None) or [])
+    finally:
+        if owns_reader:
+            reader.close()
 
     max_tid = max((int(t.max()) for t in cam_tid.values() if len(t)), default=0)
     total_pulses = max(pulses_attr, max_tid) if sync_mode != "independent" else 0
@@ -125,8 +151,8 @@ def analyze_session(
             "effective_exposure_ms": round(exp_ms, 3),
             "effective_delay_ms": round(del_ms, 3),
             "committed": int(len(cam_hw[n])),
-            "shards": list(reader.cameras[n]["frames"].shards or []),
-            "chunks": list(reader.cameras[n]["frames"].chunks or []),
+            "shards": cam_shards[n],
+            "chunks": cam_chunks[n],
         }
 
     exp_spread_ms = (max(exposures) - min(exposures)) if exposures else 0.0
@@ -484,6 +510,38 @@ def analyze_session(
         "uniformity": per_cam_uniformity,
     }
 
+    return spath, report, names, fps_1s_traces, ifi_dev_samples, plot_pairs, drop_raster
+
+
+def compute_session_analysis(
+    session_path: str | Path,
+    *,
+    reader: SessionReader | None = None,
+    preloaded: dict[str, dict[str, np.ndarray]] | None = None,
+) -> tuple[dict, str]:
+    """Compute in-memory session audit report and formatted summary without writing files."""
+    _, report, *_ = _analyze_core(session_path, reader=reader, preloaded=preloaded)
+    return report, format_analysis_report(report)
+
+
+def analyze_session(
+    session_path: str | Path,
+    *,
+    out_dir: str | Path | None = None,
+    reader: SessionReader | None = None,
+    preloaded: dict[str, dict[str, np.ndarray]] | None = None,
+) -> tuple[dict, str, Path, Path]:
+    """
+    Analyze a `.zarr` session for multi-view 3D reconstruction readiness:
+      1. Cross-view parameter consistency & exposure-midpoint shift
+      2. Timestamp & trigger_id correspondence (`DIRECT_INDEX_SAFE` + pairwise sync residuals)
+      3. Per-view drop attribution & multi-view triangulation completeness yield
+      4. Micro IFI jitter, macro 1s/60s windowed FPS uniformity & clock drift
+    """
+    spath, report, names, fps_1s_traces, ifi_dev_samples, plot_pairs, drop_raster = _analyze_core(
+        session_path, reader=reader, preloaded=preloaded
+    )
+
     target_dir = Path(out_dir).resolve() if out_dir else spath
     target_dir.mkdir(parents=True, exist_ok=True)
     if target_dir == spath:
@@ -503,7 +561,7 @@ def analyze_session(
         plot_pairs=plot_pairs,
         drop_raster=drop_raster,
     )
-    text_summary = _format_terminal_report(report, json_path, png_path)
+    text_summary = format_analysis_report(report, json_path=json_path, png_path=png_path)
     return report, text_summary, json_path, png_path
 
 
@@ -648,7 +706,12 @@ def _render_summary_plot(
     plt.close(fig)
 
 
-def _format_terminal_report(report: dict, json_path: Path, png_path: Path) -> str:
+def format_analysis_report(
+    report: dict,
+    *,
+    json_path: Path | None = None,
+    png_path: Path | None = None,
+) -> str:
     ov = report["overview"]
     ps = report["parameters"]
     dy = report["drops_and_yield"]
@@ -712,6 +775,8 @@ def _format_terminal_report(report: dict, json_path: Path, png_path: Path) -> st
     if ov["sync_mode"] != "independent" and len(report["uniformity"]) >= 2:
         lines.append(f"  Max 1s Cross-View FPS Spread: {ov['max_1s_cross_view_fps_spread']:.2f} FPS")
 
-    lines.append(f"\nSaved JSON : {json_path}")
-    lines.append(f"Saved Plot : {png_path}")
+    if json_path is not None:
+        lines.append(f"\nSaved JSON : {json_path}")
+    if png_path is not None:
+        lines.append(f"Saved Plot : {png_path}")
     return "\n".join(lines)

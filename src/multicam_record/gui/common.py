@@ -24,6 +24,83 @@ def spin(low, high, value, decimals: int | None = None):
     return widget
 
 
+class JumpSlider(W.QSlider):
+    """QSlider that jumps directly to the clicked groove position and supports immediate drag."""
+
+    def __init__(self, orientation=C.Qt.Orientation.Horizontal, parent=None):
+        super().__init__(orientation, parent)
+        self._groove_drag = False
+
+    def _value_from_point(self, pt: C.QPoint) -> int:
+        opt = W.QStyleOptionSlider()
+        self.initStyleOption(opt)
+        groove = self.style().subControlRect(
+            W.QStyle.ComplexControl.CC_Slider,
+            opt,
+            W.QStyle.SubControl.SC_SliderGroove,
+            self,
+        )
+        handle = self.style().subControlRect(
+            W.QStyle.ComplexControl.CC_Slider,
+            opt,
+            W.QStyle.SubControl.SC_SliderHandle,
+            self,
+        )
+        if self.orientation() == C.Qt.Orientation.Horizontal:
+            span = max(1, groove.width() - handle.width())
+            pos = pt.x() - groove.x() - handle.width() // 2
+            upside_down = opt.upsideDown
+        else:
+            span = max(1, groove.height() - handle.height())
+            pos = pt.y() - groove.y() - handle.height() // 2
+            upside_down = not opt.upsideDown
+        pos = max(0, min(span, pos))
+        return W.QStyle.sliderValueFromPosition(
+            self.minimum(), self.maximum(), pos, span, upside_down
+        )
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == C.Qt.MouseButton.LeftButton and self.maximum() > self.minimum():
+            pt = event.position().toPoint()
+            opt = W.QStyleOptionSlider()
+            self.initStyleOption(opt)
+            handle = self.style().subControlRect(
+                W.QStyle.ComplexControl.CC_Slider,
+                opt,
+                W.QStyle.SubControl.SC_SliderHandle,
+                self,
+            )
+            if not handle.contains(pt):
+                val = self._value_from_point(pt)
+                self._groove_drag = True
+                self.setSliderDown(True)
+                self.setSliderPosition(val)
+                self.setValue(val)
+                self.sliderPressed.emit()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._groove_drag:
+            val = self._value_from_point(event.position().toPoint())
+            self.setSliderPosition(val)
+            self.setValue(val)
+            self.sliderMoved.emit(val)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._groove_drag and event.button() == C.Qt.MouseButton.LeftButton:
+            self._groove_drag = False
+            self.setSliderDown(False)
+            self.sliderReleased.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 def style(app: W.QApplication) -> None:
     app.setStyle("Fusion")
     app.setAttribute(C.Qt.ApplicationAttribute.AA_DontUseNativeDialogs, True)
