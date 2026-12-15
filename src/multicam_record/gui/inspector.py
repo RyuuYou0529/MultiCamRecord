@@ -2,6 +2,7 @@ import argparse
 from pathlib import Path
 import sys
 from threading import Event, Lock, Thread
+import time
 
 from .common import AdaptiveGallery, C, JumpSlider, LevelControls, W, button, spin, style
 from ..analyze import analyze_session, compute_session_analysis
@@ -15,7 +16,17 @@ from ..session import (
     ExportCancelled,
     Inspector,
     _safe_file_stem,
+    detect_hw_encoder,
 )
+
+
+def _fmt_eta(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    if sec >= 3600:
+        return f"{sec // 3600}h {(sec % 3600) // 60:02d}m"
+    if sec >= 60:
+        return f"{sec // 60}m {sec % 60:02d}s"
+    return f"{sec}s"
 
 
 class _FrameLoader(C.QObject):
@@ -360,17 +371,29 @@ class ExportVideoDialog(W.QDialog):
         self.cb_preset = W.QComboBox()
         for p in EXPORT_PRESETS:
             self.cb_preset.addItem(p, p)
-        self.cb_preset.setCurrentIndex(max(0, self.cb_preset.findData("fast")))
+        self.cb_preset.setCurrentIndex(max(0, self.cb_preset.findData("veryfast")))
 
         self.cb_fps_mode = W.QComboBox()
         self.cb_fps_mode.addItem("Keep Real-Time Speed (orig FPS / step)", "realtime")
         self.cb_fps_mode.addItem("Keep Original FPS (step× timelapse)", "original")
+
+        n_cams_max = max(1, len(data.session.names))
+        self.sp_parallel = spin(1, n_cams_max, n_cams_max)
+        self.sp_parallel.setToolTip("Number of camera videos to encode concurrently")
+        self.chk_hw = W.QCheckBox("Use GPU hardware encoder (if available)")
+        self.chk_hw.setChecked(True)
+
+        perf_row = W.QHBoxLayout()
+        perf_row.setSpacing(10)
+        perf_row.addWidget(self.sp_parallel)
+        perf_row.addWidget(self.chk_hw, 1)
 
         enc_form.addRow("Codec", self.cb_codec)
         enc_form.addRow("Container", self.cb_container)
         enc_form.addRow("Quality (CRF)", self.sp_crf)
         enc_form.addRow("Speed Preset", self.cb_preset)
         enc_form.addRow("Step FPS Mode", self.cb_fps_mode)
+        enc_form.addRow("Parallel Cams", perf_row)
         layout.addWidget(grp_enc)
 
         # 4. Output Location
@@ -455,6 +478,16 @@ class ExportVideoDialog(W.QDialog):
         self.cb_preset.setEnabled(bool(spec["supports_preset"]))
         if spec["supports_crf"] and self.sp_crf.value() == 0:
             self.sp_crf.setValue(int(spec["default_crf"]))
+        hw_name = detect_hw_encoder(codec_key) if not spec["lossless"] else None
+        if hw_name:
+            self.chk_hw.setText(f"GPU Hardware Acceleration ({hw_name})")
+            self.chk_hw.setEnabled(True)
+        elif spec["lossless"]:
+            self.chk_hw.setText("GPU Hardware Acceleration (CPU lossless only)")
+            self.chk_hw.setEnabled(False)
+        else:
+            self.chk_hw.setText("GPU Hardware Acceleration (not available · using CPU)")
+            self.chk_hw.setEnabled(False)
         self._refresh_preview()
 
     def _selected_views(self) -> list[str]:
@@ -539,18 +572,20 @@ class ExportVideoDialog(W.QDialog):
             container=str(self.cb_container.currentData() or "mp4"),
             codec=str(self.cb_codec.currentData() or "h265"),
             crf=int(self.sp_crf.value()),
-            preset=str(self.cb_preset.currentData() or "fast"),
+            preset=str(self.cb_preset.currentData() or "veryfast"),
             fps_mode=str(self.cb_fps_mode.currentData() or "realtime"),
             prefix=self.ed_prefix.text().strip() or Path(self._data.session.path).stem,
             overwrite=bool(self.chk_overwrite.isChecked()),
             write_manifest=bool(self.chk_manifest.isChecked()),
+            parallel=int(self.sp_parallel.value()),
+            hw_accel=bool(self.chk_hw.isEnabled() and self.chk_hw.isChecked()),
         )
 
 
 class InspectorWindow(W.QMainWindow):
     analysis_ready = C.Signal(int, object, str)
     analysis_failed = C.Signal(int, str)
-    export_progress = C.Signal(str, int, int, int, int)
+    export_progress = C.Signal(str, int, int, int)
     export_done = C.Signal(bool, str)
 
     def __init__(self, path: str | Path | None = None):
@@ -974,24 +1009,33 @@ class InspectorWindow(W.QMainWindow):
         data = self.data
         cancel_ev = Event()
         self._export_cancel = cancel_ev
+        self._export_t0 = time.monotonic()
 
-        def on_progress(cam_name: str, cam_idx: int, total_cams: int, frame_i: int, total_frames: int) -> None:
+        def on_progress(label: str, done_frames: int, total_frames: int, active_cams: int) -> None:
             try:
-                self.export_progress.emit(cam_name, cam_idx, total_cams, frame_i, total_frames)
+                self.export_progress.emit(label, done_frames, total_frames, active_cams)
             except RuntimeError:
                 pass
 
         def run():
+            t0 = time.monotonic()
             try:
                 res = data.export(
                     progress_cb=on_progress,
                     cancel_event=cancel_ev,
                     **opts,
                 )
+                dt = max(0.01, time.monotonic() - t0)
                 n_files = len(res["files"])
                 n_frames = int(res["frame_count"])
+                total_f = n_files * n_frames
+                encs = sorted(set((res.get("encoders") or {}).values()))
+                enc_txt = f" [{', '.join(encs)}]" if encs else ""
                 out_dir = res["out_dir"]
-                msg = f"Exported {n_files} video(s) ({n_frames:,} frames each) to {out_dir}"
+                msg = (
+                    f"Exported {n_files} video(s) ({n_frames:,} frames each){enc_txt} "
+                    f"in {dt:.1f}s ({total_f / dt:.0f} fps) → {out_dir}"
+                )
                 ok = True
             except ExportCancelled:
                 msg = "Export cancelled (partial files cleaned up)."
@@ -1022,17 +1066,19 @@ class InspectorWindow(W.QMainWindow):
             self.statusBar().showMessage("Cancelling export...")
 
     def _on_export_progress(
-        self, cam_name: str, cam_idx: int, total_cams: int, frame_i: int, total_frames: int
+        self, label: str, done_frames: int, total_frames: int, active_cams: int
     ) -> None:
-        done_units = cam_idx * total_frames + frame_i
-        all_units = max(1, total_cams * total_frames)
-        pct = min(100, int(round(100.0 * done_units / all_units)))
+        all_units = max(1, total_frames)
+        pct = min(100, int(round(100.0 * done_frames / all_units)))
+        elapsed = max(0.05, time.monotonic() - getattr(self, "_export_t0", time.monotonic()))
+        fps = done_frames / elapsed
+        eta_txt = f" · ETA {_fmt_eta((all_units - done_frames) / fps)}" if fps > 0.5 and done_frames < all_units else ""
         self.export_bar.setValue(pct)
         self.export_bar.setFormat(
-            f"{cam_name} ({cam_idx + 1}/{total_cams}) · {frame_i:,}/{total_frames:,} ({pct}%)"
+            f"{label} · {done_frames:,}/{all_units:,} ({pct}%) · {fps:.0f} fps{eta_txt}"
         )
         self.statusBar().showMessage(
-            f"Exporting {cam_name} ({cam_idx + 1}/{total_cams}) · {frame_i:,}/{total_frames:,} frames ({pct}%)"
+            f"Exporting ({label}) · {done_frames:,}/{all_units:,} frames ({pct}%) · {fps:.0f} fps{eta_txt}"
         )
 
     def _on_export_done(self, ok: bool, message: str) -> None:

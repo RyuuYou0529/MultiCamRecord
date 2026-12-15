@@ -72,10 +72,21 @@ class SessionIOTests(unittest.TestCase):
             self.assertIsNotNone(inspector.image("cam1", 1))
             self.assertIsNone(inspector.image("cam2", 1))
 
-            # Standalone per-camera export (default MP4 + H.265, full Python slice [0:4:1])
+            # Standalone per-camera parallel export (default MP4 + H.265, full Python slice [0:4:1])
             exp_dir = Path(tmp) / "exports_h265"
-            res = inspector.export(exp_dir, ["cam1", "cam2"], start=0, stop=4, step=1)
+            progress_events = []
+            res = inspector.export(
+                exp_dir,
+                ["cam1", "cam2"],
+                start=0,
+                stop=4,
+                step=1,
+                parallel=2,
+                progress_cb=lambda lbl, done, total, act: progress_events.append((lbl, done, total, act)),
+            )
             self.assertEqual(res["frame_count"], 4)
+            self.assertEqual(res["workers"], 2)
+            self.assertTrue(progress_events and progress_events[-1][1] == 8 and progress_events[-1][2] == 8)
             self.assertEqual(set(res["files"].keys()), {"cam1", "cam2"})
             for name, vpath in res["files"].items():
                 self.assertTrue(vpath.exists())
