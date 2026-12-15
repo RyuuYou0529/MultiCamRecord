@@ -63,6 +63,7 @@ class RigProfile:
     show_histogram: bool = True
     layout_mode: str = "grid"
     debug_mode: bool = False
+    auto_levels_on_live: bool = True
     cameras: dict[str, dict] = field(default_factory=dict)
 
     def apply_to_camera(self, cfg: CameraConfig, default_index: int) -> CameraConfig:
@@ -130,6 +131,7 @@ def save_rig_profile(profile: RigProfile, path: str | Path = DEFAULT_RIG_PATH) -
         f"show_histogram = {_toml_val(bool(profile.show_histogram))}",
         f"layout_mode = {_toml_val(str(profile.layout_mode))}",
         f"debug_mode = {_toml_val(bool(profile.debug_mode))}",
+        f"auto_levels_on_live = {_toml_val(bool(profile.auto_levels_on_live))}",
         "",
         "[sync]",
         f"mode = {_toml_val(str(profile.sync.mode))}",
@@ -176,6 +178,7 @@ def load_rig_profile(path: str | Path | None = None) -> RigProfile:
     profile.show_histogram = bool(ui.get("show_histogram", True))
     profile.layout_mode = str(ui.get("layout_mode", "grid"))
     profile.debug_mode = bool(ui.get("debug_mode", False))
+    profile.auto_levels_on_live = bool(ui.get("auto_levels_on_live", True))
 
     s = raw.get("sync", {})
     mode = str(s.get("mode", "daisy_chain"))

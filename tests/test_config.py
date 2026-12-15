@@ -65,6 +65,7 @@ class ConfigAndProcessingTests(unittest.TestCase):
                     prefix="exp",
                 ),
                 debug_mode=True,
+                auto_levels_on_live=False,
             )
             prof.update_from_cameras(cams)
             save_rig_profile(prof, rig_file)
@@ -76,6 +77,7 @@ class ConfigAndProcessingTests(unittest.TestCase):
             self.assertEqual(reloaded.recording.folder, str(ws))
             self.assertEqual(workspace_logs_dir(reloaded.recording.folder), ws / "logs")
             self.assertTrue(reloaded.debug_mode)
+            self.assertFalse(reloaded.auto_levels_on_live)
             applied = reloaded.apply_to_camera(CameraConfig(serial="102"), 2)
             self.assertEqual(applied.view_name, "cam_2")
             # Display levels (black, white, gamma) are intentionally not persisted in rig.toml

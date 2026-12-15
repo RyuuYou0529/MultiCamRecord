@@ -495,6 +495,15 @@ class RecorderWindow(W.QMainWindow):
         self.level_controls = LevelControls(compact=False)
         self.level_controls.levels_changed.connect(self._on_levels_changed)
         v_fmt.addWidget(self.level_controls)
+
+        self.chk_auto_levels_on_live = W.QCheckBox("Auto Levels on Live (all active)")
+        self.chk_auto_levels_on_live.setToolTip(
+            "Automatically run one-shot Auto Levels (Black/White only; Gamma unchanged) "
+            "for all active cameras whenever Live preview starts"
+        )
+        self.chk_auto_levels_on_live.setChecked(self.profile.auto_levels_on_live)
+        self.chk_auto_levels_on_live.toggled.connect(self._on_auto_levels_live_toggled)
+        v_fmt.addWidget(self.chk_auto_levels_on_live)
         v_fmt.addStretch()
         cols.addWidget(grp_fmt, 3)
 
@@ -808,6 +817,7 @@ class RecorderWindow(W.QMainWindow):
         self.profile.show_histogram = self.chk_hist.isChecked()
         self.profile.layout_mode = str(self.view_mode.currentData())
         self.profile.debug_mode = self.chk_debug.isChecked()
+        self.profile.auto_levels_on_live = self.chk_auto_levels_on_live.isChecked()
         self.profile.sync.mode = self.current_mode
         self.profile.sync.fps = clamp_fps(self.top_fps.value())
         self.profile.sync.pico_port = self.cb_port.currentText().strip()
@@ -841,6 +851,7 @@ class RecorderWindow(W.QMainWindow):
             self.chk_hist.setChecked(self.profile.show_histogram)
             self.gallery.set_show_histogram(self.profile.show_histogram)
             self.chk_debug.setChecked(self.profile.debug_mode)
+            self.chk_auto_levels_on_live.setChecked(self.profile.auto_levels_on_live)
             fps = clamp_fps(self.profile.sync.fps)
             self.top_fps.setValue(fps)
             self._sync_sliders_to_fps(fps)
@@ -1783,6 +1794,10 @@ class RecorderWindow(W.QMainWindow):
         if not self._sync_ui_guard:
             self._persist()
 
+    def _on_auto_levels_live_toggled(self, _checked: bool) -> None:
+        if not self._sync_ui_guard:
+            self._persist()
+
     def _select_camera_by_view(self, view_name: str) -> None:
         for i, c in enumerate(self.configs):
             if c.view_name == view_name:
@@ -1838,7 +1853,11 @@ class RecorderWindow(W.QMainWindow):
                 rec_cfg,
                 pico_factory=self._pico_factory,
             )
-            self._auto_contrast_pending = set() if record else {c.serial for c in active}
+            self._auto_contrast_pending = (
+                set()
+                if (record or not self.chk_auto_levels_on_live.isChecked())
+                else {c.serial for c in active}
+            )
             self._rate_stamp, self._rate_bytes, self._write_rate = time.monotonic(), 0, 0.0
             if record:
                 self.btn_record.setText("Starting...")
