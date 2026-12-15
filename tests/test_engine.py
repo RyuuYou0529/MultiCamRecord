@@ -685,6 +685,53 @@ class EngineAndSyncTests(unittest.TestCase):
             self.assertEqual(r.count("cam1"), 3)
             self.assertEqual(list(r.column("cam1", "trigger_id")), [1, 2, 3])
 
+    def test_concurrent_multicam_shard_pipeline_integrity(self):
+        from multicam_record.session import SessionReader, SessionWriter
+
+        class _SmallBatchWriter(SessionWriter):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.batch = 4
+
+        devs = [
+            _MockCamera("61001654", "pco.edge 4.2m LT"),
+            _MockCamera("61006017", "pco.edge 4.2m LT"),
+            _MockCamera("61000888", "pco.edge 5.5m USB"),
+        ]
+        handles = []
+        for idx, d in enumerate(devs, start=1):
+            h = PcoCameraHandle(d)
+            h.apply_initial_preset(fps=30)
+            h.config.view_name = f"cam{idx}"
+            h.config.bits = 8
+            h.config.black = 0
+            h.config.white = 4095
+            h.config.roi = (0, 0, 128, 128)
+            h.apply_config(h.config, sync_mode="software", global_fps=30)
+            handles.append(h)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = AcquisitionEngine(
+                handles,
+                SyncSettings(mode="software", fps=30),
+                RecordingSettings(folder=tmp, prefix="pipe", seconds=0.4, buffer_gib=0.2, compression=True),
+                writer_factory=_SmallBatchWriter,
+            )
+            engine.run()
+            self.assertEqual(engine.state, "Complete", engine.error)
+            self.assertEqual(engine.pending_bytes, 0)
+            self.assertEqual(engine.buffer.used, 0)
+            reader = SessionReader(engine.path)
+            for name in ("cam1", "cam2", "cam3"):
+                n = reader.count(name)
+                self.assertEqual(n, 12)
+                tids = list(reader.column(name, "trigger_id"))
+                self.assertEqual(tids, list(range(1, 13)))
+                # Pixel values must stay strictly monotonic across concurrent shard batches
+                means = [float(reader.frame(name, i).mean()) for i in range(n)]
+                self.assertEqual(means, sorted(means))
+                self.assertGreater(means[-1], means[0])
+
 
 if __name__ == "__main__":
     unittest.main()

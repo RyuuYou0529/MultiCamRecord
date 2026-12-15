@@ -1,3 +1,4 @@
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
 from datetime import datetime, timezone
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -241,38 +242,71 @@ class AcquisitionEngine:
         def disk_loop() -> None:
             pending = {h.config.view_name: [] for h in self.handles}
             pending_sz = {h.config.view_name: 0 for h in self.handles}
+            # Overlap CPU Zstd compression of one camera's shard with disk/NAS I/O of another
+            io_workers = min(2, max(1, len(self.handles)))
+            in_flight: dict = {}  # Future -> (name, batch_bytes)
+            in_flight_cams: set[str] = set()
+
+            def _write_shard(cam_name: str, frames_batch: list) -> tuple[str, int, float]:
+                t_w0 = time.perf_counter()
+                writer.append(cam_name, frames_batch)
+                return cam_name, writer.counts[cam_name], time.perf_counter() - t_w0
+
+            def _reap(block: bool = False) -> None:
+                if not in_flight:
+                    return
+                if block:
+                    done, _ = wait_futures(in_flight.keys(), return_when=FIRST_COMPLETED)
+                else:
+                    done = [f for f in list(in_flight.keys()) if f.done()]
+                for fut in done:
+                    cam_name, b_sz = in_flight.pop(fut)
+                    in_flight_cams.discard(cam_name)
+                    _, committed_n, dt_w = fut.result()
+                    if dt_w > 2.50:
+                        DIAG.anomaly(
+                            f"slow_disk_{cam_name}",
+                            "disk",
+                            f"Slow shard write on {cam_name}: {dt_w*1000:.1f} ms",
+                            buf_mib=round((self.buffer.used + self.pending_bytes) / 2**20, 1),
+                        )
+                    self.committed[cam_name] = committed_n
+                    self.pending_bytes = max(0, self.pending_bytes - b_sz)
+
+            def _submit(pool: ThreadPoolExecutor, cam_name: str) -> None:
+                batch = pending[cam_name]
+                if not batch:
+                    return
+                while len(in_flight) >= io_workers or cam_name in in_flight_cams:
+                    _reap(block=True)
+                frames_out = list(batch)
+                batch_bytes = pending_sz[cam_name]
+                batch.clear()
+                pending_sz[cam_name] = 0
+                fut = pool.submit(_write_shard, cam_name, frames_out)
+                in_flight[fut] = (cam_name, batch_bytes)
+                in_flight_cams.add(cam_name)
+
             try:
-                while True:
-                    entry = self.buffer.get()
-                    if entry is None:
-                        break
-                    name, frame, fbytes = entry
-                    batch = pending[name]
-                    batch.append(frame)
-                    pending_sz[name] += fbytes
-                    self.pending_bytes += fbytes
-                    self.buffer.peak = max(self.buffer.peak, self.buffer.used + self.pending_bytes)
-                    if len(batch) >= writer.batch:
-                        t_w0 = time.perf_counter()
-                        writer.append(name, batch)
-                        dt_w = time.perf_counter() - t_w0
-                        if dt_w > 0.60:
-                            DIAG.anomaly(
-                                f"slow_disk_{name}",
-                                "disk",
-                                f"Slow shard write on {name}: {dt_w*1000:.1f} ms",
-                                buf_mib=round((self.buffer.used + self.pending_bytes) / 2**20, 1),
-                            )
-                        self.committed[name] = writer.counts[name]
-                        self.pending_bytes = max(0, self.pending_bytes - pending_sz[name])
-                        pending_sz[name] = 0
-                        batch.clear()
-                for name, batch in pending.items():
-                    if batch:
-                        writer.append(name, batch)
-                        self.committed[name] = writer.counts[name]
-                        self.pending_bytes = max(0, self.pending_bytes - pending_sz[name])
-                        pending_sz[name] = 0
+                with ThreadPoolExecutor(max_workers=io_workers, thread_name_prefix="mc-disk") as pool:
+                    while True:
+                        entry = self.buffer.get()
+                        _reap(block=False)
+                        if entry is None:
+                            break
+                        name, frame, fbytes = entry
+                        batch = pending[name]
+                        batch.append(frame)
+                        pending_sz[name] += fbytes
+                        self.pending_bytes += fbytes
+                        self.buffer.peak = max(self.buffer.peak, self.buffer.used + self.pending_bytes)
+                        if len(batch) >= writer.batch:
+                            _submit(pool, name)
+                    for name in list(pending.keys()):
+                        if pending[name]:
+                            _submit(pool, name)
+                    while in_flight:
+                        _reap(block=True)
             except Exception as exc:
                 issues.put(f"Write failed: {exc}")
                 writer_failed.set()

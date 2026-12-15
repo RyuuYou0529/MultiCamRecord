@@ -93,6 +93,7 @@ class SessionWriter:
         self.arrays = {}
         self.counts = {}
         self._time_bufs = {}
+        self._cam_locks = {}
         codecs = [zarr.codecs.ZstdCodec(level=1)] if use_compress else []
 
         for cfg in configs:
@@ -101,6 +102,7 @@ class SessionWriter:
             self.groups[name] = group
             self.counts[name] = 0
             self._time_bufs[name] = {field: [] for field in TIME_FIELDS}
+            self._cam_locks[name] = Lock()
             meta = asdict(cfg)
             meta.pop("capabilities", None)
             meta["binning"] = list(cfg.binning)
@@ -142,18 +144,19 @@ class SessionWriter:
     def append(self, name: str, frames: list) -> None:
         if not frames:
             return
-        start = self.counts[name]
-        end = start + len(frames)
-        arrays = self.arrays[name]
-        capacity, h, w = arrays["frames"].shape
-        if end > capacity:
-            grown = max(end, capacity * 2, ((end + self.shard_frames - 1) // self.shard_frames) * self.shard_frames)
-            arrays["frames"].resize((grown, h, w))
-        arrays["frames"][start:end] = np.stack([f.pixels for f in frames])
-        tbuf = self._time_bufs[name]
-        for field, f_dtype in TIME_FIELD_DTYPES.items():
-            tbuf[field].append(np.asarray([getattr(f, field) for f in frames], dtype=f_dtype))
-        self.counts[name] = end
+        with self._cam_locks[name]:
+            start = self.counts[name]
+            end = start + len(frames)
+            arrays = self.arrays[name]
+            capacity, h, w = arrays["frames"].shape
+            if end > capacity:
+                grown = max(end, capacity * 2, ((end + self.shard_frames - 1) // self.shard_frames) * self.shard_frames)
+                arrays["frames"].resize((grown, h, w))
+            arrays["frames"][start:end] = np.stack([f.pixels for f in frames])
+            tbuf = self._time_bufs[name]
+            for field, f_dtype in TIME_FIELD_DTYPES.items():
+                tbuf[field].append(np.asarray([getattr(f, field) for f in frames], dtype=f_dtype))
+            self.counts[name] = end
 
     def buffered_column(self, name: str, field: str) -> np.ndarray:
         end = int(self.counts.get(name, 0))
